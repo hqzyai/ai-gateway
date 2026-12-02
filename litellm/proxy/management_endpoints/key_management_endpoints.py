@@ -6255,10 +6255,10 @@ async def _can_user_query_key_info(
         or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value
     ):
         return True
-    elif user_api_key_dict.api_key == key:
+    elif key and user_api_key_dict.api_key == key:
         return True
     # user can query their own key info
-    elif key_info.user_id == user_api_key_dict.user_id:
+    elif key_info.user_id and key_info.user_id == user_api_key_dict.user_id:
         return True
     elif await TeamMemberPermissionChecks.user_belongs_to_keys_team(
         user_api_key_dict=user_api_key_dict,

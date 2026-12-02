@@ -15067,3 +15067,78 @@ async def test_rotate_master_key_rotates_sso_identity_assertions(
         prisma_client=mock_prisma_client,
         new_master_key="sk-new-master-key",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_id,target_id", [(None, None), ("", ""), ("alice", "bob")])
+async def test_key_info_missing_or_different_identity_requires_team_permission(caller_id, target_id):
+    from litellm.proxy.management_endpoints import key_management_endpoints as endpoints
+
+    caller = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id=caller_id)
+    target = LiteLLM_VerificationToken(token="other-key", user_id=target_id, team_id="other-team")
+    with patch.object(
+        endpoints.TeamMemberPermissionChecks,
+        "user_belongs_to_keys_team",
+        AsyncMock(return_value=False),
+    ) as membership:
+        assert not await endpoints._can_user_query_key_info(caller, "other-key", target)
+    membership.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_key_info_missing_token_does_not_match_missing_caller_token():
+    from litellm.proxy.management_endpoints import key_management_endpoints as endpoints
+
+    caller = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="alice")
+    target = LiteLLM_VerificationToken(token="other-key", user_id="bob")
+    with patch.object(
+        endpoints.TeamMemberPermissionChecks,
+        "user_belongs_to_keys_team",
+        AsyncMock(return_value=False),
+    ) as membership:
+        assert not await endpoints._can_user_query_key_info(caller, None, target)
+    membership.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("access", ["owner", "same_key", "team_member", "admin"])
+async def test_key_info_identity_fix_preserves_authorized_access(access):
+    from litellm.proxy.management_endpoints import key_management_endpoints as endpoints
+
+    caller = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN if access == "admin" else LitellmUserRoles.INTERNAL_USER,
+        user_id="alice",
+        api_key="sk-caller",
+    )
+    target = LiteLLM_VerificationToken(
+        token=caller.api_key if access == "same_key" else "other-key",
+        user_id="alice" if access == "owner" else "bob",
+        team_id="team-1",
+    )
+    with patch.object(
+        endpoints.TeamMemberPermissionChecks,
+        "user_belongs_to_keys_team",
+        AsyncMock(return_value=access == "team_member"),
+    ):
+        assert await endpoints._can_user_query_key_info(caller, target.token, target)
+
+
+@pytest.mark.asyncio
+async def test_key_info_v2_excludes_unowned_key_for_unbound_caller():
+    from litellm.proxy._types import KeyRequest
+    from litellm.proxy.management_endpoints import key_management_endpoints as endpoints
+
+    caller = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, team_id="caller-team")
+    target = LiteLLM_VerificationToken(token="other-key", user_id=None, team_id="other-team")
+    prisma = MagicMock()
+    prisma.get_data = AsyncMock(return_value=[target])
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch.object(
+            endpoints.TeamMemberPermissionChecks,
+            "user_belongs_to_keys_team",
+            AsyncMock(return_value=False),
+        ),
+    ):
+        response = await endpoints.info_key_fn_v2(KeyRequest(keys=["other-key"]), caller)
+    assert response["info"] == []
