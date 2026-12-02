@@ -13,10 +13,11 @@ import asyncio
 import math
 import re
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Type, Union, cast
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -813,6 +814,9 @@ def _get_user_role(
     return role
 
 
+_AGENTOS_CREDENTIAL_METADATA = TypeAdapter(Mapping[str, object])
+
+
 def _is_api_route_allowed(
     route: str,
     request: Request,
@@ -827,6 +831,28 @@ def _is_api_route_allowed(
 
     if valid_token is None:
         raise Exception("Invalid proxy server token passed. valid_token=None.")
+
+    metadata = _AGENTOS_CREDENTIAL_METADATA.validate_python(valid_token.metadata)
+    tags = metadata.get("tags", ())
+    is_agentos_publication = metadata.get("key_type") in ("agent_api", "chat_share") and all(
+        isinstance(metadata.get(field), str) and bool(metadata[field])
+        for field in ("agent_instance_id", "org_id", "team_id")
+    )
+    is_agentos_memory = metadata.get("managed_by") == "agentos" and metadata.get("key_type") == "memory_service"
+    if (
+        (
+            is_agentos_publication
+            or is_agentos_memory
+            or isinstance(tags, list)
+            and any(tag in tags for tag in ("aos:profile", "aos:virtual"))
+        )
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and (route in ("/key", "/team/key/bulk_update") or route.startswith("/key/"))
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="AgentOS-managed credentials must manage keys through the AgentOS control plane.",
+        )
 
     if not _is_user_proxy_admin(user_obj=user_obj):  # if non-admin
         RouteChecks.non_proxy_admin_allowed_routes_check(

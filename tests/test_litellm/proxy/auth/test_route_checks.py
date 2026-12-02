@@ -3084,3 +3084,16 @@ def test_internal_user_blocked_from_search_tool_writes(route):
     assert "Only proxy admin" in str(exc_info.value)
     assert f"Route={route}" in str(exc_info.value)
     assert "Your role=internal_user" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("route", ["/key/generate", "/team/key/bulk_update", "/config/update"])
+def test_inference_only_admin_key_cannot_call_management_routes(route):
+    from fastapi import HTTPException, Request
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    token = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["llm_api_routes"])
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    with pytest.raises(HTTPException) as error:
+        RouteChecks.should_call_route(route=route, valid_token=token, request=request)
+    assert error.value.status_code in (401, 403)

@@ -4707,3 +4707,108 @@ async def test_skip_user_budget_on_team_key_flag_restores_old_behavior():
             request=MagicMock(spec=Request),
         )
     assert result is True
+
+
+@pytest.mark.parametrize("tag", ["aos:profile", "aos:virtual"])
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
+@pytest.mark.parametrize(
+    "route,method",
+    [
+        ("/key/generate", "POST"),
+        ("/key/update", "PATCH"),
+        ("/key/update", "POST"),
+        ("/key/bulk_update", "POST"),
+        ("/team/key/bulk_update", "POST"),
+        ("/key/unblock", "POST"),
+        ("/key/test/reset_spend", "POST"),
+        ("/key/delete", "DELETE"),
+        ("/key/test/regenerate", "POST"),
+        ("/key/service-account/generate", "POST"),
+    ],
+)
+def test_agentos_managed_key_cannot_mutate_native_keys(tag, role, route, method):
+    from fastapi import HTTPException, Request
+    from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+
+    token = UserAPIKeyAuth(user_id="employee", user_role=role, metadata={"tags": [tag]})
+    user = LiteLLM_UserTable(user_id="employee", user_role=role)
+    request = Request({"type": "http", "method": method, "path": route, "headers": [], "query_string": b""})
+    with pytest.raises(HTTPException) as error:
+        _is_api_route_allowed(route, request, {"metadata": {"tags": []}}, token, user)
+    assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "route,method,metadata",
+    [
+        ("/chat/completions", "POST", {"tags": ["aos:profile"]}),
+        ("/key/info", "GET", {"tags": ["aos:virtual"]}),
+        ("/key/generate", "POST", {}),
+        ("/key/generate", "POST", {"tags": ["other-project"]}),
+        ("/key/generate", "POST", {"key_type": "agent_api"}),
+        ("/key/generate", "POST", {"managed_by": "other", "key_type": "memory_service"}),
+    ],
+)
+def test_agentos_key_boundary_preserves_inference_reads_and_other_admin_keys(route, method, metadata):
+    from fastapi import Request
+    from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+
+    token = UserAPIKeyAuth(user_id="caller", user_role=LitellmUserRoles.PROXY_ADMIN, metadata=metadata)
+    user = LiteLLM_UserTable(user_id="caller", user_role=LitellmUserRoles.PROXY_ADMIN)
+    request = Request({"type": "http", "method": method, "path": route, "headers": [], "query_string": b""})
+    assert _is_api_route_allowed(route, request, {}, token, user) is True
+
+
+@pytest.mark.parametrize("kind", ["agent_api", "chat_share"])
+@pytest.mark.parametrize("route", ["/key/generate", "/team/key/bulk_update"])
+def test_agentos_publication_credentials_cannot_manage_keys(kind, route):
+    from fastapi import HTTPException, Request
+    from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+
+    token = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        metadata={"key_type": kind, "agent_instance_id": "instance-1", "org_id": "org-1", "team_id": "team-1"},
+    )
+    user = LiteLLM_UserTable(user_id="owner", user_role=LitellmUserRoles.PROXY_ADMIN)
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    with pytest.raises(HTTPException) as error:
+        _is_api_route_allowed(route, request, {}, token, user)
+    assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize("kind", ["agent_api", "chat_share"])
+def test_agentos_publication_credentials_can_call_models(kind):
+    from fastapi import Request
+    from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+
+    token = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        metadata={"key_type": kind, "agent_instance_id": "instance-1", "org_id": "org-1", "team_id": "team-1"},
+    )
+    user = LiteLLM_UserTable(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+    request = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+    assert _is_api_route_allowed("/v1/chat/completions", request, {}, token, user)
+
+
+@pytest.mark.parametrize("route", ["/key/generate", "/key/update", "/team/key/bulk_update"])
+def test_agentos_memory_service_cannot_manage_keys(route):
+    from fastapi import HTTPException, Request
+    from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+
+    token = UserAPIKeyAuth(metadata={"managed_by": "agentos", "key_type": "memory_service", "org_id": "org-1"})
+    user = LiteLLM_UserTable(user_id="service", user_role=LitellmUserRoles.INTERNAL_USER)
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    with pytest.raises(HTTPException) as error:
+        _is_api_route_allowed(route, request, {}, token, user)
+    assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/embeddings"])
+def test_agentos_memory_service_can_call_models(route):
+    from fastapi import Request
+    from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+
+    token = UserAPIKeyAuth(metadata={"managed_by": "agentos", "key_type": "memory_service", "org_id": "org-1"})
+    user = LiteLLM_UserTable(user_id="service", user_role=LitellmUserRoles.INTERNAL_USER)
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    assert _is_api_route_allowed(route, request, {}, token, user)
