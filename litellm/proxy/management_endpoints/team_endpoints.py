@@ -3595,13 +3595,12 @@ async def team_info(
             team_info = {"spend": spend}
 
         ## REMOVE HASHED TOKEN INFO before returning ##
-        for key in keys:
-            try:
-                key = key.model_dump()
-            except Exception:
-                # if using pydantic v1
-                key = key.dict()
-            key.pop("token", None)
+        keys = [  # mutable-ok: TeamInfoResponseObject requires a JSON list of sanitized key dictionaries.
+            key.model_dump(exclude={"token"})  # mutable-ok: Pydantic exclude requires a set or mapping.
+            if hasattr(key, "model_dump")  # pyright: ignore[reportUnknownArgumentType]  # Native Prisma rows have untyped model methods.
+            else key.dict(exclude={"token"})  # mutable-ok: Pydantic v1 exclude requires a set or mapping.
+            for key in keys
+        ]
 
         ## GET ALL MEMBERSHIPS ##
         returned_tm = await get_all_team_memberships(prisma_client, [team_id], user_id=None)

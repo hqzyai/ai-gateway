@@ -10077,3 +10077,36 @@ async def test_patch_returns_full_team_object_not_wrapper():
     )
     assert isinstance(result, LiteLLM_TeamTable)
     assert result.team_id == _PATCH_TEAM_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+async def test_team_info_does_not_serialize_key_tokens(role):
+    from fastapi import Request
+    from fastapi.encoders import jsonable_encoder
+    from pydantic import BaseModel
+
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    class KeyRow(BaseModel):
+        token: str
+        key_name: str
+        user_id: str
+
+    key = KeyRow(token="test-token-must-not-leak", key_name="employee-key", user_id="employee")
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=LiteLLM_TeamTable(team_id="team-1")
+    )
+    mock_prisma.get_data = AsyncMock(return_value=[key])
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch.object(team_endpoints, "get_all_team_memberships", AsyncMock(return_value=[])),
+    ):
+        response = await team_endpoints.team_info(
+            http_request=MagicMock(spec=Request),
+            team_id="team-1",
+            user_api_key_dict=UserAPIKeyAuth(user_role=role, team_id="team-1", user_id="employee"),
+        )
+    assert jsonable_encoder(response)["keys"] == [{"key_name": "employee-key", "user_id": "employee"}]
+    assert key.token == "test-token-must-not-leak"
