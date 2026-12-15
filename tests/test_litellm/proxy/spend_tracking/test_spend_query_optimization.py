@@ -502,3 +502,38 @@ async def test_global_spend_report_team_group_forwards_team_id(monkeypatch):
     params = mock_prisma.db.query_raw.call_args[0][1:]
     assert "team_x" in params, "team_id must be forwarded into the DB query params"
     assert "sl.team_id = $3" in sql, f"team query must filter on team_id. SQL was:\n{sql}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["call_mcp_tool", "list_mcp_tools", None])
+async def test_mcp_call_type_scopes_count_and_page(monkeypatch, call_type):
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.spend_tracking.spend_management_endpoints import ui_view_spend_logs
+
+    prisma = _make_ui_spend_logs_mock(count_total=0, page_rows=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    request = MagicMock()
+    request.url.path = "/spend/logs/ui"
+    await ui_view_spend_logs(
+        request=request,
+        call_type=call_type,
+        api_key=None,
+        user_id="employee",
+        request_id=None,
+        start_date="2026-02-16 00:00:00",
+        end_date="2026-02-16 23:59:59",
+        page=1,
+        page_size=50,
+        sort_by="startTime",
+        sort_order="desc",
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+    )
+    assert prisma.db.query_raw.call_count == 2
+    for call in prisma.db.query_raw.call_args_list:
+        sql, *params = call.args
+        assert "employee" in params
+        if call_type is None:
+            assert "call_type =" not in sql
+        else:
+            assert f"call_type = ${params.index(call_type) + 1}" in sql
+            assert call_type not in sql

@@ -72,11 +72,14 @@ class UsageQuery(BaseModel):
                 "search",
                 "api_key",
                 "actual_model_aliases",
+                "usage_category",
                 *(f"{b}_{n}" for n in RANGES for b in ("min", "max")),
             )
         )
         if frozenset(self.filters) - allowed or any(len(v) > 500 for v in self.filters.values()):
             raise ValueError("Invalid usage filters")
+        if self.filters.get("usage_category", "llm") not in ("llm", "mcp"):
+            raise ValueError("Invalid usage category")
         if self.filters.get("status_filter", "") not in ("", "success", "failure"):
             raise ValueError("Invalid usage status")
         if self.filters.get("actual_model_aliases"):
@@ -153,9 +156,14 @@ def build_query(query: UsageQuery) -> tuple[str, tuple[object, ...]]:
     )
     if not query.include_unowned:
         scope += (f'"user" = ANY({bind(query.user_ids)}::text[])',)
+    category = query.filters.get("usage_category")
+    if category == "mcp":
+        scope += ("call_type = 'call_mcp_tool'",)
+    elif category == "llm":
+        scope += ("COALESCE(call_type, '') NOT IN ('call_mcp_tool', 'list_mcp_tools')",)
     predicates: tuple[str, ...] = ()
     for key, value in query.filters.items():
-        if not value:
+        if not value or key == "usage_category":
             continue
         if key == "actual_model_aliases":
             predicates += (f"actual_model = ANY({bind(TypeAdapter(list[str]).validate_json(value))}::text[])",)
@@ -188,8 +196,16 @@ def build_query(query: UsageQuery) -> tuple[str, tuple[object, ...]]:
     metrics += (
         ("api_requests", "1"),
         ("successful_requests", "(status_filter = 'success')::int"),
-        ("failed_requests", "(status_filter <> 'success')::int"),
+        (
+            "failed_requests",
+            "(status_filter = 'failure')::int" if category == "mcp" else "(status_filter <> 'success')::int",
+        ),
     )
+    if category == "mcp":
+        metrics += (
+            ("duration_sum_ms", "CASE WHEN duration_ms >= 0 THEN duration_ms ELSE 0 END"),
+            ("duration_count", "CASE WHEN duration_ms >= 0 THEN 1 ELSE 0 END"),
+        )
     metrics += (
         (
             "cache_read_input_tokens",
@@ -257,6 +273,11 @@ def build_query(query: UsageQuery) -> tuple[str, tuple[object, ...]]:
     )
     dimensions = "day, model, model_group, model_id, actual_model, provider, api_key, key_alias, user_id, key_hash"
     identity_columns = 'request_id, "startTime", model, model_group, model_id, actual_model, provider, api_key, key_alias, user_id, key_hash, status_filter'
+    tool_column = "mcp_namespaced_tool_name," if category == "mcp" else ""
+    fallback_status = "'unknown'" if category == "mcp" else "'success'"
+    if category == "mcp":
+        dimensions += ", mcp_namespaced_tool_name"
+        identity_columns += ", mcp_namespaced_tool_name"
     # SpendLogs metadata can contain large request context. Extract its small
     # billing subset once, rather than repeatedly decompressing the TOAST value.
     metadata_keys = (
@@ -288,7 +309,7 @@ def build_query(query: UsageQuery) -> tuple[str, tuple[object, ...]]:
                    logs.api_key, logs."user", logs.team_id, logs.organization_id,
                    logs.session_id, logs.end_user, logs.call_type, logs.status,
                    logs.custom_llm_provider, logs.spend, logs.total_tokens, logs.prompt_tokens,
-                   logs.completion_tokens, logs.request_duration_ms,
+                   logs.completion_tokens, logs.request_duration_ms, {tool_column}
                    {metadata_object}
             FROM "LiteLLM_SpendLogs" AS logs
             CROSS JOIN LATERAL jsonb_to_record({_object("logs.metadata::jsonb")}) AS billing({metadata_columns})
@@ -319,7 +340,7 @@ def build_query(query: UsageQuery) -> tuple[str, tuple[object, ...]]:
                 THEN CASE WHEN billing_error_information #>> '{{error_code}}' = '401'
                     AND billing_error_information #>> '{{error_class}}' = 'KeyNotFoundError'
                     THEN 'success' ELSE 'failure' END
-                ELSE COALESCE(NULLIF(status, ''), NULLIF(billing_status #>> '{{}}', ''), 'success') END AS status_filter,
+                ELSE COALESCE(NULLIF(status, ''), NULLIF(billing_status #>> '{{}}', ''), {fallback_status}) END AS status_filter,
                 ({_object("billing_error_information")})->>'error_code' AS error_code,
                 COALESCE(({_object("billing_error_information")})->>'error_message',
                          CASE WHEN jsonb_typeof(billing_error_information) = 'string'
@@ -337,7 +358,7 @@ def build_query(query: UsageQuery) -> tuple[str, tuple[object, ...]]:
         ), with_metrics AS MATERIALIZED (
             SELECT request_id, "startTime", model, model_group, model_id, actual_model, provider, api_key, key_alias,
                 "user" AS user_id, billing_user_api_key_hash #>> '{{}}' AS key_hash, status_filter, prompt_tokens,
-                {raw_metric_columns}, {known_amount_columns}, saved_prices,
+                {tool_column} {raw_metric_columns}, {known_amount_columns}, saved_prices,
                 {_optional_number("billing_cost_breakdown #>> '{cache_read_cost}'")} AS actual_cache_cost
             FROM with_details
         ), with_prices AS NOT MATERIALIZED (

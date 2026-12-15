@@ -49943,6 +49943,7 @@ export interface operations {
                 sort_by?: string;
                 /** @description Sort order: asc or desc */
                 sort_order?: string | null;
+                call_type?: ("call_mcp_tool" | "list_mcp_tools") | null;
             };
             header?: never;
             path?: never;
@@ -50051,6 +50052,7 @@ export interface operations {
                 sort_by?: string;
                 /** @description Sort order: asc or desc */
                 sort_order?: string | null;
+                call_type?: ("call_mcp_tool" | "list_mcp_tools") | null;
             };
             header?: never;
             path?: never;
