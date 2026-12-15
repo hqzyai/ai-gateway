@@ -1673,6 +1673,7 @@ async def ui_view_spend_logs(
         default="desc",
         description="Sort order: asc or desc",
     ),
+    call_type: Literal["call_mcp_tool", "list_mcp_tools"] | None = None,
 ):
     """
     View spend logs with pagination support.
@@ -1885,6 +1886,10 @@ async def ui_view_spend_logs(
         sql_conditions.append(f"\"startTime\" <= (${p}::timestamptz AT TIME ZONE 'UTC')")
         sql_params.append(end_date_obj)
         p += 1
+        if call_type is not None:
+            sql_conditions.append(f"call_type = ${p}")
+            sql_params.append(call_type)
+            p += 1
 
         # Equality filters - read effective values from where_conditions (post-authorization)
         for sql_col, wc_key in [

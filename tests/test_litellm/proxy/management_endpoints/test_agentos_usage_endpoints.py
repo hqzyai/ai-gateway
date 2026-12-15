@@ -257,6 +257,7 @@ def test_legacy_or_nonobject_metadata_does_not_break_usage(db, metadata):
         {"max_spend": "-1"},
         {"min_spend": "2", "max_spend": "1"},
         {"status_filter": "wrong"},
+        {"usage_category": "other"},
     ],
 )
 def test_invalid_filters_are_rejected(filters):
@@ -738,3 +739,26 @@ async def test_employee_budget_route_rejects_non_master_keys_and_validates_scope
                 "/agentos/usage/employee-budget", json=invalid, headers={"Authorization": "Bearer test-master"}
             )
             assert response.status_code == 422
+
+
+def test_mcp_usage_excludes_discovery_and_separates_llm(db):
+    db.execute('ALTER TABLE "LiteLLM_SpendLogs" ADD COLUMN mcp_namespaced_tool_name text')
+    db.execute("""INSERT INTO "LiteLLM_SpendLogs"
+        (request_id, "startTime", "user", call_type, mcp_namespaced_tool_name, status, spend, request_duration_ms)
+        VALUES ('discover', '2026-09-23', 'alice', 'list_mcp_tools', NULL, 'success', 0, 40),
+               ('tool', '2026-09-23', 'alice', 'call_mcp_tool', 'wiki/search', 'failure', 0.2, 120),
+               ('other', '2026-09-23', 'bob', 'call_mcp_tool', 'other/search', 'success', 1, 10)""")
+    mcp = run_query(db, filters={"usage_category": "mcp"}, user_ids=["alice"])
+    assert mcp["records_total"] == 1
+    [bucket] = mcp["buckets"]
+    assert bucket["mcp_namespaced_tool_name"] == "wiki/search"
+    assert bucket["metrics"]["failed_requests"] == 1
+    assert bucket["metrics"]["duration_sum_ms"] == 120
+    assert bucket["metrics"]["spend"] == 0.2
+    assert run_query(db, filters={"usage_category": "llm"}, user_ids=["alice"])["records_total"] == 10005
+    assert run_query(db, user_ids=["alice"])["records_total"] == 10007
+    db.execute("""UPDATE "LiteLLM_SpendLogs" SET status = NULL, request_duration_ms = NULL
+                  WHERE request_id = 'tool'""")
+    [unknown] = run_query(db, filters={"usage_category": "mcp"}, user_ids=["alice"])["buckets"]
+    assert unknown["metrics"]["duration_count"] == 0
+    assert unknown["metrics"]["successful_requests"] == unknown["metrics"]["failed_requests"] == 0
