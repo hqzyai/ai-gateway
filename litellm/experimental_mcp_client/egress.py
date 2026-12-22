@@ -75,11 +75,25 @@ class PinnedBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        async with asyncio.timeout(timeout if timeout is not None else 30):
-            records = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            addresses = tuple(sorted(frozenset(str(record[4][0]) for record in records)))
-            validate_addresses(host, port, addresses, self.allowed)
-            return await self.backend.connect_tcp(addresses[0], port, timeout, local_address, socket_options)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (timeout if timeout is not None else 30)
+        options = tuple(socket_options) if socket_options is not None else None
+        try:
+            async with asyncio.timeout_at(deadline):
+                records = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                addresses = tuple(dict.fromkeys(str(record[4][0]) for record in records))
+                validate_addresses(host, port, addresses, self.allowed)
+                for index, address in enumerate(addresses):
+                    remaining = len(addresses) - index
+                    attempt_timeout = max(0.0, deadline - loop.time()) / remaining
+                    try:
+                        return await self.backend.connect_tcp(address, port, attempt_timeout, local_address, options)
+                    except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                        if remaining == 1:
+                            raise
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout() from exc
+        raise ValueError("mcp_url_not_allowed")
 
     async def connect_unix_socket(
         self,
