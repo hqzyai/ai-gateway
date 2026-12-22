@@ -1,9 +1,12 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 
+from litellm.proxy._experimental.mcp_server.cost_calculator import MCPCostCalculator
+from litellm.proxy._experimental.mcp_server.mcp_server_manager import _normalize_mcp_server_cost_info
 from litellm.proxy._experimental.mcp_server.qcc import (
     call_qcc_document_tool,
     get_qcc_catalog,
@@ -11,7 +14,6 @@ from litellm.proxy._experimental.mcp_server.qcc import (
     is_qcc_free_result,
     resolve_qcc_cost_info,
 )
-from litellm.proxy._experimental.mcp_server.mcp_server_manager import _normalize_mcp_server_cost_info
 
 
 def document_result(status, pages=None, task_id="document-task"):
@@ -21,14 +23,14 @@ def document_result(status, pages=None, task_id="document-task"):
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(payload))])
 
 
-def test_qcc_catalog_covers_all_ten_services_and_one_dollar_per_credit():
+def test_qcc_catalog_covers_ten_services_at_ten_credits_per_yuan():
     catalog = get_qcc_catalog()
-    assert catalog.usd_per_credit == 1
+    assert catalog.usd_per_credit == 0.1
     assert len(catalog.servers) == 10
-    assert sum(len(s.mcp_server_cost_info.get("tool_name_to_cost_per_query") or {}) for s in catalog.servers) == 202
+    assert sum(len(s.mcp_server_cost_info.get("tool_name_to_cost_per_query") or {}) for s in catalog.servers) == 203
     company = get_qcc_preset("https://agent.qcc.com/mcp/company/stream")
-    assert company.mcp_server_cost_info["tool_name_to_cost_per_query"]["get_company_registration_info"] == 3
-    assert company.mcp_server_cost_info["tool_name_to_cost_per_query"]["get_shareholder_info"] == 20
+    assert company.mcp_server_cost_info["tool_name_to_cost_per_query"]["get_company_registration_info"] == 0.3
+    assert company.mcp_server_cost_info["tool_name_to_cost_per_query"]["get_shareholder_info"] == 2
     assert all(s.auth_type == "bearer_token" and s.transport == "http" for s in catalog.servers)
     assert all(s.mcp_server_cost_info["require_tool_pricing"] for s in catalog.servers)
 
@@ -55,7 +57,7 @@ def test_qcc_config_load_keeps_custom_metadata_and_explicit_zero_price():
     _normalize_mcp_server_cost_info(info, "https://agent.qcc.com/mcp/company/stream")
     assert info["owner"] == "test"
     assert info["mcp_server_cost_info"]["tool_name_to_cost_per_query"]["get_company_registration_info"] == 0
-    assert info["mcp_server_cost_info"]["tool_name_to_cost_per_query"]["get_shareholder_info"] == 20
+    assert info["mcp_server_cost_info"]["tool_name_to_cost_per_query"]["get_shareholder_info"] == 2
 
 
 @pytest.mark.asyncio
@@ -168,8 +170,6 @@ async def test_free_document_result_is_preserved_without_pages_or_polling():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("submitted_extra", [None, {"settlement": "charged"}])
 async def test_free_result_lookup_does_not_waive_original_document_parse(submitted_extra):
-    from types import SimpleNamespace
-    from litellm.proxy._experimental.mcp_server.cost_calculator import MCPCostCalculator
 
     submitted = document_result("processing")
     if submitted_extra is not None:
@@ -191,4 +191,33 @@ async def test_free_result_lookup_does_not_waive_original_document_parse(submitt
             }
         }
     )
-    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging_obj, result) == 4
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging_obj, result) == 0.4
+
+
+@pytest.mark.parametrize(
+    "service,tool,credits",
+    [
+        ("company", "get_company_profile", 1),
+        ("company", "get_company_registration_info", 3),
+        ("company", "get_actual_controller", 5),
+        ("company", "get_shareholder_info", 20),
+        ("operation", "get_bond_financing_info", 3),
+        ("regulation", "get_legal_article_semantic_search", 3),
+        ("case", "get_judicial_case_detail", 3),
+        ("tender", "search_proposed_projects", 5),
+        ("document", "get_parse_result", 0),
+    ],
+)
+def test_qcc_settles_official_credits_once(service: str, tool: str, credits: int) -> None:
+    url = f"https://agent.qcc.com/mcp/{service}/stream"
+    info = resolve_qcc_cost_info(url, None)
+    assert MCPCostCalculator.is_tool_priced(info, tool)
+    metadata = {
+        "name": tool,
+        "mcp_server_resource": "https://agent.qcc.com",
+        "mcp_server_cost_info": resolve_qcc_cost_info(url, info),
+    }
+    log = SimpleNamespace(model_call_details={"mcp_tool_call_metadata": metadata})
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(log, CallToolResult(content=[])) == credits / 10
+    free = CallToolResult(content=[], _extra={"settlement": "free_no_match"})
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(log, free) == 0
