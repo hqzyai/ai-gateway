@@ -45,6 +45,7 @@ from litellm.proxy._experimental.mcp_server.db import (
 from litellm.proxy._experimental.mcp_server.outbound_credentials.sso_assertion_store import (
     rotate_sso_identity_assertions_master_key,
 )
+from litellm.proxy._experimental.mcp_server.tool_list_notifications import tool_list_notifications
 from litellm.proxy._types import *
 from litellm.proxy._types import LiteLLM_VerificationToken, hash_token
 from litellm.proxy.auth.auth_checks import (
@@ -2657,6 +2658,9 @@ async def update_key_fn(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+
+        if data.object_permission is not None or data.team_id is not None or data.access_group_ids is not None:
+            tool_list_notifications.permissions_changed(key_hash=_hash_token_if_needed(key))
 
         if data.spend is not None:
             from litellm.proxy.proxy_server import spend_counter_cache

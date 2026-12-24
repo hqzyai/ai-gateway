@@ -25,6 +25,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.proxy._experimental.mcp_server.tool_list_notifications import tool_list_notifications
 from litellm.proxy._types import (
     UI_TEAM_ID,
     BlockTeamRequest,
@@ -1931,6 +1932,9 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+
+        if data.object_permission is not None or data.access_group_ids is not None:
+            tool_list_notifications.permissions_changed(team_id=team_row.team_id)
 
         # Enterprise Feature - Audit Logging. Enable with litellm.store_audit_logs = True
         if litellm.store_audit_logs is True:

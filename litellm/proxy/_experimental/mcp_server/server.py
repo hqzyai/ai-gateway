@@ -59,6 +59,7 @@ from litellm.proxy._experimental.mcp_server.mcp_context import (
     _mcp_gateway_server_name,
 )
 from litellm.proxy._experimental.mcp_server.mcp_debug import MCPDebug
+from litellm.proxy._experimental.mcp_server.tool_list_notifications import Subscription, tool_list_notifications
 from litellm.proxy._experimental.mcp_server.utils import (
     LITELLM_MCP_SERVER_DESCRIPTION,
     LITELLM_MCP_SERVER_NAME,
@@ -436,6 +437,11 @@ if MCP_AVAILABLE:
         notification_options: Optional[NotificationOptions] = None,
         experimental_capabilities: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> InitializationOptions:
+        notification_options = NotificationOptions(
+            tools_changed=True,
+            prompts_changed=bool(notification_options and notification_options.prompts_changed),
+            resources_changed=bool(notification_options and notification_options.resources_changed),
+        )
         opts = Server.create_initialization_options(
             self,
             notification_options=notification_options,
@@ -493,6 +499,7 @@ if MCP_AVAILABLE:
     _stateful_session_active_request_counts: Dict[str, int] = {}
 
     def _remove_stateful_session_tracking(session_id: str) -> None:
+        tool_list_notifications.remove(session_id)
         _stateful_session_auth_contexts.pop(session_id, None)
         _stateful_session_auth_context_last_seen.pop(session_id, None)
         _stateful_session_owners.pop(session_id, None)
@@ -645,12 +652,12 @@ if MCP_AVAILABLE:
                     _stateful_auth_context_cleanup_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await _stateful_auth_context_cleanup_task
-                if _session_manager_cm:
-                    await _session_manager_cm.__aexit__(None, None, None)
-                if _session_manager_stateful_cm:
-                    await _session_manager_stateful_cm.__aexit__(None, None, None)
                 if _sse_session_manager_cm:
                     await _sse_session_manager_cm.__aexit__(None, None, None)
+                if _session_manager_stateful_cm:
+                    await _session_manager_stateful_cm.__aexit__(None, None, None)
+                if _session_manager_cm:
+                    await _session_manager_cm.__aexit__(None, None, None)
             except Exception as e:
                 verbose_logger.exception(f"Error during session manager shutdown: {e}")
 
@@ -658,6 +665,7 @@ if MCP_AVAILABLE:
             _session_manager_stateful_cm = None
             _sse_session_manager_cm = None
             _stateful_auth_context_cleanup_task = None
+            tool_list_notifications.clear()
             _SESSION_MANAGERS_INITIALIZED = False
 
     @contextlib.asynccontextmanager
@@ -672,6 +680,13 @@ if MCP_AVAILABLE:
     ########################################################
     ############### MCP Server Routes #######################
     ########################################################
+
+    async def _visible_server_prefixes(sid: str) -> frozenset[str]:
+        auth = _stateful_session_auth_contexts.get(sid)
+        if auth is None:
+            return frozenset()
+        servers = await _get_allowed_mcp_servers(auth.user_api_key_auth, auth.mcp_servers, auth.client_ip)
+        return frozenset(_aggregate_server_key(item) for item in servers)
 
     @server.list_tools()
     async def handle_list_tools() -> "ListToolsResult | List[Tool]":
@@ -702,6 +717,18 @@ if MCP_AVAILABLE:
                 raw_headers,
                 _client_ip,
             ) = await get_or_extract_auth_context()
+            sid = _mcp_session_id_from_headers(raw_headers)
+            subscription = None
+            owner = _stateful_session_auth_contexts.get(sid) if sid else None
+            if req_ctx and sid and owner is not None and owner is get_active_auth_context():
+                subscription = Subscription(
+                    team_id=user_api_key_auth.team_id if user_api_key_auth else None,
+                    key_hash=user_api_key_auth.api_key if user_api_key_auth else None,
+                    send=req_ctx.session.send_tool_list_changed,
+                    visible_servers=lambda: _visible_server_prefixes(sid),
+                )
+                tool_list_notifications.subscribe(sid, subscription)
+                owner.tool_subscription = subscription
             verbose_logger.debug(f"MCP list_tools - User API Key Auth from context: {user_api_key_auth}")
             verbose_logger.debug(f"MCP list_tools - MCP servers from context: {mcp_servers}")
             verbose_logger.debug(
@@ -733,6 +760,8 @@ if MCP_AVAILABLE:
                 list_tools_log_source="mcp_protocol",
             )
             verbose_logger.info(f"MCP list_tools - Successfully returned {len(listing.tools)} tools")
+            if subscription is not None:
+                subscription.listed = frozenset(listing.outcomes)
             if not listing.outcomes:
                 return listing.tools
             outcome_meta = {
@@ -4202,6 +4231,11 @@ if MCP_AVAILABLE:
             ) -> None:
                 _increment_active_request_session(initialized_session_id)
 
+            async def _stream_send(message: Message) -> None:
+                await send(message)
+                if session_id and message["type"] == "http.response.start" and message["status"] == 200:
+                    tool_list_notifications.stream_opened(session_id)
+
             async def _dispatch() -> None:
                 auth_user = _set_or_update_auth_context(
                     user_api_key_auth=user_api_key_auth,
@@ -4215,7 +4249,7 @@ if MCP_AVAILABLE:
                     touch_last_seen=(scope.get("method") or "").upper() != "DELETE",
                     copy_existing_session_auth_context=is_initialize,
                 )
-                local_send = send
+                local_send = _stream_send if request_method == "GET" else send
                 if use_stateful and is_initialize:
                     local_send = _wrap_send_with_stateful_session_auth_context(
                         local_send,

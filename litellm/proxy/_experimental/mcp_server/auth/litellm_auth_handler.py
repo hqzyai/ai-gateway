@@ -2,6 +2,7 @@ from typing import Dict, List, Optional
 
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
+from litellm.proxy._experimental.mcp_server.tool_list_notifications import Subscription
 from litellm.proxy._types import UserAPIKeyAuth
 
 
@@ -37,3 +38,4 @@ class MCPAuthenticatedUser(AuthenticatedUser):
         self.oauth2_headers = oauth2_headers
         self.raw_headers = raw_headers
         self.client_ip = client_ip
+        self.tool_subscription: Optional[Subscription] = None

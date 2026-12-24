@@ -100,6 +100,7 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.types import (
     ServerSpec,
     TokenExchangeConfig,
 )
+from litellm.proxy._experimental.mcp_server.tool_list_notifications import tool_list_notifications
 from litellm.proxy._experimental.mcp_server.utils import (
     MCP_TOOL_PREFIX_SEPARATOR,
     MCPMissingUserEnvVarsError,
@@ -1611,6 +1612,7 @@ class MCPServerManager:
         if evicted is not None:
             verbose_logger.debug("Removed MCP Server: %s", mcp_server.server_id or mcp_server.server_name)
             self._cleanup_server_tool_routing_artifacts(evicted)
+            tool_list_notifications.servers_changed(frozenset((get_server_prefix(evicted) or "unknown",)))
         else:
             verbose_logger.warning(f"Server ID {mcp_server.server_id} not found in registry")
 
@@ -2047,6 +2049,7 @@ class MCPServerManager:
                 self._assign_unique_short_prefix(new_server)
                 self.registry[mcp_server.server_id] = new_server
                 await self._maybe_register_openapi_tools(new_server)
+                tool_list_notifications.servers_changed(frozenset((get_server_prefix(new_server) or "unknown",)))
                 verbose_logger.debug(f"Added MCP Server: {new_server.name}")
 
         except Exception as e:
@@ -2058,11 +2061,7 @@ class MCPServerManager:
         # state, evict any stale registry entry so subsequent tool calls and
         # health probes can't reach it.
         if mcp_server.approval_status not in (None, "active", "approved"):
-            evicted = self.registry.pop(mcp_server.server_id, None)
-            if evicted is None and mcp_server.server_name:
-                evicted = self.registry.pop(mcp_server.server_name, None)
-            if evicted is not None:
-                self._cleanup_server_tool_routing_artifacts(evicted)
+            self.remove_server(mcp_server)
             return
         try:
             if mcp_server.server_id in self.registry:
@@ -2071,17 +2070,23 @@ class MCPServerManager:
                 new_server = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
                 # Carry the previously-resolved short prefix across so the
                 # tool names stay stable for clients holding cached lists.
-                existing_prefix = self.registry[mcp_server.server_id].short_prefix
+                previous = self.registry[mcp_server.server_id]
+                existing_prefix = previous.short_prefix
                 if existing_prefix and not new_server.short_prefix:
                     new_server.short_prefix = existing_prefix
                 _carry_forward_resolved_oauth_endpoints(
                     new_server=new_server,
-                    previous_server=self.registry[mcp_server.server_id],
+                    previous_server=previous,
                 )
                 self._assign_unique_short_prefix(new_server)
                 self.registry[mcp_server.server_id] = new_server
                 await self._maybe_register_openapi_tools(new_server)
+                tool_list_notifications.servers_changed(
+                    frozenset(get_server_prefix(item) or "unknown" for item in (previous, new_server))
+                )
                 verbose_logger.debug(f"Updated MCP Server: {new_server.name}")
+            else:
+                await self.add_server(mcp_server)
 
         except Exception as e:
             verbose_logger.debug(f"Failed to udpate MCP server: {str(e)}")
@@ -5132,6 +5137,17 @@ class MCPServerManager:
                 )
 
         self.registry = registered_registry
+        tool_list_notifications.servers_changed(
+            frozenset(
+                get_server_prefix(item) or "unknown"
+                for before, after in (
+                    (previous_registry, registered_registry),
+                    (registered_registry, previous_registry),
+                )
+                for sid, item in before.items()
+                if item != after.get(sid)
+            )
+        )
         if registered_openapi_tools:
             self.initialize_tool_name_to_mcp_server_name_mapping()
 
