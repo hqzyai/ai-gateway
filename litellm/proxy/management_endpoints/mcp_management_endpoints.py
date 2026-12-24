@@ -1340,6 +1340,17 @@ if MCP_AVAILABLE:
         # goes through the non-admin sanitizer
         if not _user_is_full_admin(user_api_key_dict):
             return _sanitize_mcp_server_for_non_admin(redacted)
+        if from_db:
+            credentials = getattr(mcp_server, "credentials", None) or {}
+            stored = credentials.get("auth_value")
+            redacted.token_configured = bool(
+                stored
+                and decrypt_value_helper(
+                    value=stored, key="auth_value", exception_type="debug", return_original_value=True
+                )
+            )
+        else:
+            redacted.token_configured = bool(registry_server.authentication_token)
         return redacted
 
     @router.post(
