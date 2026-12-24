@@ -757,6 +757,8 @@ class TestListMCPServers:
 
             assert result.server_id == "server-1"
             assert result.credentials is None
+            assert result.token_configured is True
+            assert "top-secret" not in result.model_dump_json()
             assert mock_server.credentials == {"auth_value": "top-secret"}
             assert result.status == "healthy"
 
@@ -807,6 +809,7 @@ class TestListMCPServers:
             assert result.server_id == "server-2"
             # credentials attribute should still be absent and no exception raised
             assert not hasattr(result, "credentials")
+            assert result.token_configured is False
             assert result.status == "healthy"
 
     @pytest.mark.asyncio
@@ -4072,6 +4075,7 @@ async def test_fetch_single_mcp_server_env_vars_full_admin_vs_view_only():
 
     view_only = await _fetch(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
     assert view_only.env_vars is None
+    assert view_only.token_configured is None
 
     # The source record must never be mutated.
     assert {ev.name: ev.value for ev in server.env_vars}["ADMIN_API_KEY"] == "super-secret"
