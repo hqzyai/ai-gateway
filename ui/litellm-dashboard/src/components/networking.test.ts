@@ -29,26 +29,24 @@ describe("networking - expired session handling", () => {
     global.fetch = originalFetch;
   });
 
-  it("should call clearTokenCookies on expired session", async () => {
-    const errorData = "Authentication Error - Expired Key";
-    const { default: NotificationsManager } = await import("./molecules/notifications_manager");
-
-    if (errorData.includes("Authentication Error - Expired Key")) {
-      NotificationsManager.info("UI Session Expired. Logging out.");
-      clearTokenCookies();
+  it("redirects an expired session once to the mounted login page after an unrelated error", async () => {
+    const { setServerRootPath } = await import("@/lib/serverRootPath");
+    const replace = vi.fn();
+    const original = Networking.serverRootPath;
+    vi.stubGlobal("window", { location: { pathname: "/litellm/ui/", replace } });
+    try {
+      setServerRootPath("/litellm");
+      await Networking.handleError("Some other error");
+      expect(clearTokenCookies).not.toHaveBeenCalled();
+      const error = { message: "Authentication Error - Expired Key" };
+      await Networking.handleError(error);
+      await Networking.handleError(error);
+      expect(clearTokenCookies).toHaveBeenCalledOnce();
+      expect(replace).toHaveBeenCalledExactlyOnceWith("/litellm/ui/login/");
+    } finally {
+      setServerRootPath(original);
+      vi.unstubAllGlobals();
     }
-
-    expect(clearTokenCookies).toHaveBeenCalledOnce();
-  });
-
-  it("should not clear cookies for non-authentication errors", () => {
-    const errorData = "Some other error";
-
-    if (errorData.includes("Authentication Error - Expired Key")) {
-      clearTokenCookies();
-    }
-
-    expect(clearTokenCookies).not.toHaveBeenCalled();
   });
 
   it("should surface backend detail error when updateSSOSettings fails", async () => {

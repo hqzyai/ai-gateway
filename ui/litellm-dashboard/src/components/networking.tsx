@@ -45,6 +45,7 @@ import {
   registerBaseUrlGetter,
   registerErrorHandler,
 } from "@/lib/http/runtime";
+import { getLoginUrl } from "@/utils/returnUrlUtils";
 import { serverRootPath, setServerRootPath } from "@/lib/serverRootPath";
 
 export { serverRootPath };
@@ -298,24 +299,21 @@ export interface CredentialsResponse {
   credentials: CredentialItem[];
 }
 
-let lastErrorTime = 0;
+let lastSessionExpiry = 0;
 
-export const handleError = async (errorData: string | any) => {
+export const handleError = async (errorData: unknown) => {
   const currentTime = Date.now();
-  if (currentTime - lastErrorTime > 60000) {
-    // 60000 milliseconds = 60 seconds
-    // Convert errorData to string if it isn't already
-    const errorString = typeof errorData === "string" ? errorData : JSON.stringify(errorData);
-    if (errorString.includes("Authentication Error - Expired Key")) {
-      NotificationsManager.info("UI Session Expired. Logging out.");
-      lastErrorTime = currentTime;
-      clearTokenCookies();
-      const browserLocation = getWindowLocation();
-      if (browserLocation) {
-        window.location.href = browserLocation.pathname;
-      }
-    }
-    lastErrorTime = currentTime;
+  if (currentTime - lastSessionExpiry <= 60000) return;
+  const message = typeof errorData === "string" ? errorData : JSON.stringify(errorData);
+  if (!message?.includes("Authentication Error - Expired Key")) return;
+
+  lastSessionExpiry = currentTime;
+  NotificationsManager.info("UI Session Expired. Logging out.");
+  clearTokenCookies();
+  const location = getWindowLocation();
+  const loginPath = getLoginUrl(serverRootPath.replace(/\/+$/, ""));
+  if (location && location.pathname !== loginPath) {
+    location.replace(loginPath);
   }
 };
 

@@ -13,6 +13,20 @@ describe("cookieUtils", () => {
   });
 
   describe("clearTokenCookies", () => {
+    it("clears both the proxy and UI token cookies on a nested dashboard page", () => {
+      const original = window.location.href;
+      try {
+        window.history.replaceState(null, "", "/litellm/ui/team/");
+        document.cookie = "token=expired; path=/litellm/";
+        storeLoginToken("cached");
+        expect(getCookie("token")).toBe("cached");
+        clearTokenCookies();
+        expect(getCookie("token")).toBeNull();
+      } finally {
+        window.history.replaceState(null, "", original);
+      }
+    });
+
     it("should clear token cookie from root path", () => {
       document.cookie = "token=test-token-value; path=/";
       expect(getCookie("token")).toBe("test-token-value");

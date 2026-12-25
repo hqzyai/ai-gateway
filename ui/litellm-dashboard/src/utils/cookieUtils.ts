@@ -36,7 +36,10 @@ export function clearTokenCookies() {
   // Include current path in case of custom server root path
   const currentPath = window.location.pathname;
   const uiCookiePath = getUiCookiePath();
+  // A reverse proxy can rewrite the server's Path=/ to the mount directory.
+  const mountPath = uiCookiePath.slice(0, -"/ui".length);
   const paths = ["/", uiCookiePath];
+  if (mountPath) paths.push(mountPath, mountPath + "/");
 
   // Add the current path directory if it's different from root and /ui
   if (currentPath && currentPath !== "/" && !currentPath.startsWith("/ui")) {
