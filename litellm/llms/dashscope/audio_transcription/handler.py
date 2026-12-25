@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import Coroutine, Protocol
 
@@ -400,17 +401,25 @@ class DashScopeAudioTranscriptionHandler:
         processed = process_audio_file(audio_file)
         task_id = str(uuid.uuid4()).replace("-", "")
         run_task = self._streaming_run_task(model, task_id, params)
-        with connector(url, additional_headers=auth_headers, open_timeout=self._timeout_seconds(timeout)) as websocket:
+        seconds = self._timeout_seconds(timeout)
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            connector(url, additional_headers=auth_headers, open_timeout=seconds) as websocket,
+        ):
             websocket.send(json.dumps(run_task))
             self._expect_sync_event(websocket, "task-started", timeout)
             chunk_size = self._positive_int(params.get("chunk_size"), 3200)
             interval = self._non_negative_float(params.get("chunk_interval"), 0.1)
+            receiver = executor.submit(self._collect_sync_transcription, websocket)
             for offset in range(0, len(processed.file_content), chunk_size):
+                if receiver.done():
+                    return receiver.result()
                 websocket.send(processed.file_content[offset : offset + chunk_size])
                 if interval:
                     self._sync_sleep(interval)
-            websocket.send(json.dumps(self._finish_task(task_id)))
-            return self._collect_sync_transcription(websocket, timeout)
+            if not receiver.done():
+                websocket.send(json.dumps(self._finish_task(task_id)))
+            return receiver.result(timeout=seconds)
 
     async def _async_streaming_transcription(
         self,
@@ -442,12 +451,25 @@ class DashScopeAudioTranscriptionHandler:
             await self._expect_async_event(websocket, "task-started", timeout)
             chunk_size = self._positive_int(params.get("chunk_size"), 3200)
             interval = self._non_negative_float(params.get("chunk_interval"), 0.1)
-            for offset in range(0, len(processed.file_content), chunk_size):
-                await websocket.send(processed.file_content[offset : offset + chunk_size])
-                if interval:
+
+            async def send_audio() -> None:
+                for offset in range(0, len(processed.file_content), chunk_size):
+                    await websocket.send(processed.file_content[offset : offset + chunk_size])
                     await self._async_sleep(interval)
-            await websocket.send(json.dumps(self._finish_task(task_id)))
-            return await self._collect_async_transcription(websocket, timeout)
+                await websocket.send(json.dumps(self._finish_task(task_id)))
+
+            receiver = asyncio.create_task(self._collect_async_transcription(websocket))
+            sender = asyncio.create_task(send_audio())
+            try:
+                await asyncio.wait((receiver, sender), return_when=asyncio.FIRST_COMPLETED)
+                if receiver.done():
+                    return receiver.result()
+                await sender
+                return await asyncio.wait_for(receiver, timeout=self._timeout_seconds(timeout))
+            finally:
+                sender.cancel()
+                receiver.cancel()
+                await asyncio.gather(sender, receiver, return_exceptions=True)
 
     @staticmethod
     def _streaming_run_task(model: str, task_id: str, params: JsonObject) -> JsonObject:
@@ -493,13 +515,11 @@ class DashScopeAudioTranscriptionHandler:
             if self._event_name(event) == expected_event:
                 return event
 
-    def _collect_sync_transcription(
-        self, websocket: SyncWebSocket, timeout: float | httpx.Timeout
-    ) -> TranscriptionResponse:
+    def _collect_sync_transcription(self, websocket: SyncWebSocket) -> TranscriptionResponse:
         sentences = dict[str, str]()
         usage: JsonObject = {}
         while True:
-            event = self._event(websocket.recv(self._timeout_seconds(timeout)))
+            event = self._event(websocket.recv())
             self._raise_event_error(event)
             event_name = self._event_name(event)
             if event_name == "result-generated":
@@ -511,13 +531,11 @@ class DashScopeAudioTranscriptionHandler:
                 usage.update(self._payload_usage(event))
                 return self._streaming_response(sentences, usage)
 
-    async def _collect_async_transcription(
-        self, websocket: AsyncWebSocket, timeout: float | httpx.Timeout
-    ) -> TranscriptionResponse:
+    async def _collect_async_transcription(self, websocket: AsyncWebSocket) -> TranscriptionResponse:
         sentences = dict[str, str]()
         usage: JsonObject = {}
         while True:
-            message = await asyncio.wait_for(websocket.recv(), timeout=self._timeout_seconds(timeout))
+            message = await websocket.recv()
             event = self._event(message)
             self._raise_event_error(event)
             event_name = self._event_name(event)

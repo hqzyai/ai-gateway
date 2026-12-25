@@ -1,5 +1,8 @@
+import asyncio
 import json
+from collections.abc import Mapping
 from contextlib import nullcontext
+from queue import Queue
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -14,6 +17,7 @@ from litellm.llms.dashscope.audio_transcription.transformation import (
     STREAMING_ASR_MODEL,
     DashScopeAudioTranscriptionConfig,
 )
+from litellm.llms.dashscope.common_utils import DashScopeError
 from litellm.types.utils import TranscriptionResponse
 from litellm.utils import ProviderConfigManager
 
@@ -142,13 +146,15 @@ def test_dashscope_filetrans_rejects_multiple_urls() -> None:
 class _SyncWebSocket:
     def __init__(self, messages: list[str | bytes]) -> None:
         self.messages = iter(messages)
+        self.pending: Queue[str | bytes] = Queue(maxsize=1)
         self.sent: list[str | bytes] = []
 
     def send(self, message: str | bytes) -> None:
         self.sent.append(message)
+        self.pending.put(next(self.messages), timeout=2)
 
     def recv(self, timeout: float | None = None) -> str | bytes:
-        return next(self.messages)
+        return self.pending.get(timeout=2)
 
 
 def test_dashscope_streaming_asr_collects_audio_results_and_duration() -> None:
@@ -206,3 +212,114 @@ def test_dashscope_audio_transcription_registration() -> None:
         provider=litellm.LlmProviders.DASHSCOPE,
     )
     assert isinstance(config, DashScopeAudioTranscriptionConfig)
+
+
+class _AsyncWebSocket:
+    def __init__(self, failure: str = "") -> None:
+        self.failure = failure
+        self.pending: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+        self.count = 0
+        self.reading = asyncio.Event()
+        self.finished = False
+
+    async def send(self, message: str | bytes) -> None:
+        if isinstance(message, str):
+            self.finished = cast(str, json.loads(message)["header"]["action"]) == "finish-task"
+            if self.finished and self.failure == "timeout":
+                return
+            event = "task-finished" if self.finished else "task-started"
+            await self.pending.put(json.dumps({"header": {"event": event}}))
+            return
+        self.count += 1
+        if self.failure == "send":
+            raise OSError("send failed")
+        if self.failure == "receive":
+            await self.pending.put(json.dumps({"header": {"event": "task-failed", "error_message": "invalid audio"}}))
+            return
+        sentence = {"sentence_id": 1, "text": str(self.count)}
+        await self.pending.put(
+            json.dumps(
+                {
+                    "header": {"event": "result-generated"},
+                    "payload": {"output": {"sentence": sentence}, "usage": {"duration": self.count}},
+                }
+            )
+        )
+
+    async def recv(self, decode: bool | None = None) -> str:
+        self.reading.set()
+        try:
+            return await self.pending.get()
+        finally:
+            self.reading.clear()
+
+
+async def _transcribe(socket: _AsyncWebSocket) -> TranscriptionResponse:
+    def connect(
+        uri: str, *, additional_headers: Mapping[str, str], open_timeout: float | None
+    ) -> nullcontext[_AsyncWebSocket]:
+        return nullcontext(socket)
+
+    handler = DashScopeAudioTranscriptionHandler(async_connector=connect)
+    response = handler.audio_transcriptions(
+        model=STREAMING_ASR_MODEL,
+        audio_file=("sample.wav", bytes(3200 * 100)),
+        optional_params={"chunk_interval": 0},
+        litellm_params={},
+        model_response=TranscriptionResponse(),
+        timeout=0.5,
+        max_retries=0,
+        logging_obj=MagicMock(),
+        api_key="sk-test",
+        api_base=None,
+        atranscription=True,
+    )
+    assert not isinstance(response, TranscriptionResponse)
+    return await response
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_drains_interim_results_while_uploading() -> None:
+    socket = _AsyncWebSocket()
+    result = await asyncio.wait_for(_transcribe(socket), 3)
+    assert socket.finished
+    assert result.text == "100"
+    assert socket.count == 100
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_stops_upload_on_provider_failure() -> None:
+    socket = _AsyncWebSocket("receive")
+    with pytest.raises(DashScopeError, match="invalid audio"):
+        await asyncio.wait_for(_transcribe(socket), 3)
+    assert socket.count < 100
+    assert not socket.finished
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_stops_reader_on_send_failure() -> None:
+    socket = _AsyncWebSocket("send")
+    with pytest.raises(OSError, match="send failed"):
+        await asyncio.wait_for(_transcribe(socket), 3)
+    assert not socket.reading.is_set()
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_times_out_waiting_for_final_event() -> None:
+    socket = _AsyncWebSocket("timeout")
+    with pytest.raises(asyncio.TimeoutError):
+        await _transcribe(socket)
+    assert socket.finished
+    assert not socket.reading.is_set()
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_cancellation_stops_both_tasks() -> None:
+    socket = _AsyncWebSocket()
+    task = asyncio.create_task(_transcribe(socket))
+    await asyncio.wait_for(socket.reading.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not socket.reading.is_set()
+    assert not socket.finished
