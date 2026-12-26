@@ -21,10 +21,9 @@ from litellm.types.utils import FileTypes, TranscriptionResponse
 
 from ..common_utils import DashScopeError
 from .transformation import (
-    FILE_TRANSCRIPTION_MODEL,
-    STREAMING_ASR_MODEL,
     DashScopeAudioTranscriptionConfig,
     JsonObject,
+    asr_mode,
 )
 
 JSON_OBJECT_ADAPTER = TypeAdapter(JsonObject)
@@ -153,7 +152,8 @@ class DashScopeAudioTranscriptionHandler:
         headers: Mapping[str, str],
         config: DashScopeAudioTranscriptionConfig,
     ) -> TranscriptionResponse:
-        if model == FILE_TRANSCRIPTION_MODEL:
+        mode = asr_mode(model)
+        if mode == "filetrans":
             return self._sync_file_transcription(
                 model,
                 audio_file,
@@ -167,7 +167,7 @@ class DashScopeAudioTranscriptionHandler:
                 headers,
                 config,
             )
-        if model == STREAMING_ASR_MODEL:
+        if mode == "streaming":
             return self._sync_streaming_transcription(
                 model, audio_file, optional_params, litellm_params, timeout, api_key, api_base, headers, config
             )
@@ -187,7 +187,8 @@ class DashScopeAudioTranscriptionHandler:
         headers: Mapping[str, str],
         config: DashScopeAudioTranscriptionConfig,
     ) -> TranscriptionResponse:
-        if model == FILE_TRANSCRIPTION_MODEL:
+        mode = asr_mode(model)
+        if mode == "filetrans":
             return await self._async_file_transcription(
                 model,
                 audio_file,
@@ -201,7 +202,7 @@ class DashScopeAudioTranscriptionHandler:
                 headers,
                 config,
             )
-        if model == STREAMING_ASR_MODEL:
+        if mode == "streaming":
             return await self._async_streaming_transcription(
                 model, audio_file, optional_params, litellm_params, timeout, api_key, api_base, headers, config
             )

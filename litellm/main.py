@@ -7748,9 +7748,8 @@ def transcription(
             DashScopeAudioTranscriptionHandler,
         )
         from litellm.llms.dashscope.audio_transcription.transformation import (
-            FILE_TRANSCRIPTION_MODEL,
-            STREAMING_ASR_MODEL,
             DashScopeAudioTranscriptionConfig,
+            asr_mode,
         )
 
         if not isinstance(provider_config, DashScopeAudioTranscriptionConfig):
@@ -7777,7 +7776,7 @@ def transcription(
                 **(dashscope_extra_body if isinstance(dashscope_extra_body, dict) else {}),
                 **direct_dashscope_params,
             }
-        if model in (FILE_TRANSCRIPTION_MODEL, STREAMING_ASR_MODEL):
+        if asr_mode(model) != "sync":
             response = DashScopeAudioTranscriptionHandler().audio_transcriptions(
                 model=model,
                 audio_file=file,

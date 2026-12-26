@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from queue import Queue
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -13,13 +13,29 @@ import litellm
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.dashscope.audio_transcription.handler import DashScopeAudioTranscriptionHandler
 from litellm.llms.dashscope.audio_transcription.transformation import (
-    FILE_TRANSCRIPTION_MODEL,
-    STREAMING_ASR_MODEL,
     DashScopeAudioTranscriptionConfig,
 )
 from litellm.llms.dashscope.common_utils import DashScopeError
 from litellm.types.utils import TranscriptionResponse
 from litellm.utils import ProviderConfigManager
+
+
+FILE_TRANSCRIPTION_MODEL = "qwen-audio-3.0-asr-flash-filetrans"
+
+
+@pytest.mark.parametrize(
+    ("model", "url"),
+    [
+        ("qwen-audio-3.1-asr-flash-streaming", "wss://example.com/api-ws/v1/inference"),
+        ("future-asr-pro-streaming", "wss://example.com/api-ws/v1/inference"),
+        ("future-asr-pro-filetrans", "https://example.com/api/v1/services/audio/asr/transcription"),
+        ("qwen-audio-3.1-asr-flash", "https://example.com/api/v1/services/aigc/multimodal-generation/generation"),
+        ("other-tts-streaming", "https://example.com/api/v1/services/aigc/multimodal-generation/generation"),
+    ],
+)
+def test_dashscope_asr_url(model: str, url: str) -> None:
+    config = DashScopeAudioTranscriptionConfig()
+    assert config.get_complete_url("https://example.com/compatible-mode/v1", None, model, {}, {}) == url
 
 
 def test_dashscope_synchronous_asr_transformation_and_duration() -> None:
@@ -157,7 +173,8 @@ class _SyncWebSocket:
         return self.pending.get(timeout=2)
 
 
-def test_dashscope_streaming_asr_collects_audio_results_and_duration() -> None:
+@pytest.mark.parametrize("model", ["qwen-audio-3.0-asr-flash-streaming", "qwen-audio-3.1-asr-flash-streaming"])
+def test_dashscope_streaming_asr_collects_audio_results_and_duration(model: str) -> None:
     websocket = _SyncWebSocket(
         [
             json.dumps({"header": {"event": "task-started"}, "payload": {}}),
@@ -182,23 +199,18 @@ def test_dashscope_streaming_asr_collects_audio_results_and_duration() -> None:
             json.dumps({"header": {"event": "task-finished"}, "payload": {}}),
         ]
     )
-    handler = DashScopeAudioTranscriptionHandler(
-        sync_connector=lambda *args, **kwargs: nullcontext(websocket),
-        sync_sleep=lambda _: None,
-    )
-    result = handler.audio_transcriptions(
-        model=STREAMING_ASR_MODEL,
-        audio_file=("sample.wav", b"abcd"),
-        optional_params={"extra_body": {"chunk_size": 2, "chunk_interval": 0}},
-        litellm_params={},
-        model_response=TranscriptionResponse(),
-        timeout=10,
-        max_retries=0,
-        logging_obj=MagicMock(),
-        api_key="sk-test",
-        api_base=None,
-    )
+    with patch("websockets.sync.client.connect", return_value=nullcontext(websocket)) as connect:
+        result = litellm.transcription(
+            model=f"dashscope/{model}",
+            file=("sample.wav", b"abcd"),
+            extra_body={"chunk_size": 2, "chunk_interval": 0},
+            api_key="sk-test",
+            api_base="https://dashscope.example.com/api/v1",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(400)))),
+        )
 
+    assert connect.call_args.args[0] == "wss://dashscope.example.com/api-ws/v1/inference"
+    assert json.loads(cast(str, websocket.sent[0]))["payload"]["model"] == model
     assert isinstance(result, TranscriptionResponse)
     assert result.text == "你好"
     assert result._hidden_params["audio_transcription_duration"] == 1.25
@@ -262,7 +274,7 @@ async def _transcribe(socket: _AsyncWebSocket) -> TranscriptionResponse:
 
     handler = DashScopeAudioTranscriptionHandler(async_connector=connect)
     response = handler.audio_transcriptions(
-        model=STREAMING_ASR_MODEL,
+        model="qwen-audio-3.1-asr-flash-streaming",
         audio_file=("sample.wav", bytes(3200 * 100)),
         optional_params={"chunk_interval": 0},
         litellm_params={},
