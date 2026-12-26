@@ -1,6 +1,6 @@
 import base64
 from collections.abc import Mapping, Sequence
-from typing import List
+from typing import List, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
@@ -20,10 +20,17 @@ from ..common_utils import DashScopeError
 DEFAULT_DASHSCOPE_API_BASE = "https://dashscope.aliyuncs.com/api/v1"
 SYNCHRONOUS_ASR_PATH = "/services/aigc/multimodal-generation/generation"
 FILE_TRANSCRIPTION_PATH = "/services/audio/asr/transcription"
-STREAMING_ASR_MODEL = "qwen-audio-3.0-asr-flash-streaming"
-FILE_TRANSCRIPTION_MODEL = "qwen-audio-3.0-asr-flash-filetrans"
 JsonObject = dict[str, JsonValue]
 JSON_OBJECT_ADAPTER = TypeAdapter(JsonObject)
+
+
+def asr_mode(model: str) -> Literal["streaming", "filetrans", "sync"]:
+    if "-asr-" in model:
+        if model.endswith("-streaming"):
+            return "streaming"
+        if model.endswith("-filetrans"):
+            return "filetrans"
+    return "sync"
 
 
 class _DashScopeASRMessage(BaseModel):
@@ -97,9 +104,10 @@ class DashScopeAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         stream: bool | None = None,
     ) -> str:
         base = self.normalize_api_base(api_base)
-        if model == FILE_TRANSCRIPTION_MODEL:
+        mode = asr_mode(model)
+        if mode == "filetrans":
             return f"{base}{FILE_TRANSCRIPTION_PATH}"
-        if model == STREAMING_ASR_MODEL:
+        if mode == "streaming":
             return self.websocket_url(api_base)
         return f"{base}{SYNCHRONOUS_ASR_PATH}"
 
@@ -132,7 +140,7 @@ class DashScopeAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: JsonObject,
         litellm_params: JsonObject,
     ) -> AudioTranscriptionRequestData:
-        if model == FILE_TRANSCRIPTION_MODEL:
+        if asr_mode(model) == "filetrans":
             return AudioTranscriptionRequestData(data=self.transform_file_transcription_request(model, optional_params))
 
         processed_audio = process_audio_file(audio_file)
