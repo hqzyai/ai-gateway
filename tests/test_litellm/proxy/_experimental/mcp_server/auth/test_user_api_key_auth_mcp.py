@@ -6261,3 +6261,22 @@ class TestAggregateGatewayDcrChallenge:
             with pytest.raises(ProxyException) as exc_info:
                 await MCPRequestHandler.process_mcp_request(self._scope())
         assert str(exc_info.value.code) == "500"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_tools", "team_tools", "expected"),
+    [(None, ["x"], ["x"]), ([], ["x"], []), (["x"], [], []), (None, [], []), (["x"], ["x", "y"], ["x"])],
+)
+async def test_tool_limits_distinguish_absence_from_explicit_deny(key_tools, team_tools, expected):
+    def permission(names):
+        return LiteLLM_ObjectPermissionTable(
+            object_permission_id="acl", mcp_tool_permissions={"s": names} if names is not None else {}
+        )
+
+    auth = UserAPIKeyAuth(api_key="sk-fixture", object_permission=permission(key_tools))
+    with patch.object(MCPRequestHandler, "_get_team_object_permission", AsyncMock(return_value=permission(team_tools))):
+        assert await MCPRequestHandler.get_allowed_tools_for_server("s", auth) == expected
+    with patch.object(MCPRequestHandler, "_get_team_object_permission", AsyncMock(side_effect=TimeoutError)):
+        assert await MCPRequestHandler.get_allowed_tools_for_server("s", auth) == []
+        assert not await MCPRequestHandler.is_tool_allowed_for_server("x", "s", auth)

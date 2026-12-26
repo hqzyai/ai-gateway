@@ -4496,6 +4496,16 @@ class MCPServerManager:
         if extra_headers is not None and len(extra_headers) == 0:
             extra_headers = None
 
+        from .auth.agentos import authorize_invocation, route_for
+
+        route = route_for(mcp_server)
+        if route:
+            if not self.check_allowed_or_banned_tools(original_tool_name, mcp_server) or extra_headers:
+                raise HTTPException(403, "MCP invocation not authorized")
+            server_auth_header = await authorize_invocation(
+                route, mcp_server, user_api_key_auth, server_auth_header, original_tool_name, arguments
+            )
+
         stdio_env = self._build_stdio_env(mcp_server, raw_headers)
 
         client = await self._create_mcp_client(
