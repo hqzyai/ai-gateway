@@ -1032,6 +1032,9 @@ class MCPServerManager:
             oauth_token_store=self._per_user_oauth_token_store,
             token_exchanger=build_token_exchanger(),
         )
+        from .oa_notifications import OaNotifications
+
+        self.oa_notifications = OaNotifications()
         self.registry: dict[str, MCPServer] = {}
         self.config_mcp_servers: dict[str, MCPServer] = {}
         """
@@ -1611,6 +1614,7 @@ class MCPServerManager:
             evicted = self.registry.pop(mcp_server.server_name, None)
         if evicted is not None:
             verbose_logger.debug("Removed MCP Server: %s", mcp_server.server_id or mcp_server.server_name)
+            self.oa_notifications.reconcile(self.registry.values())
             self._cleanup_server_tool_routing_artifacts(evicted)
             tool_list_notifications.servers_changed(frozenset((get_server_prefix(evicted) or "unknown",)))
         else:
@@ -2048,6 +2052,7 @@ class MCPServerManager:
                 new_server = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
                 self._assign_unique_short_prefix(new_server)
                 self.registry[mcp_server.server_id] = new_server
+                self.oa_notifications.reconcile(self.registry.values())
                 await self._maybe_register_openapi_tools(new_server)
                 tool_list_notifications.servers_changed(frozenset((get_server_prefix(new_server) or "unknown",)))
                 verbose_logger.debug(f"Added MCP Server: {new_server.name}")
@@ -2080,6 +2085,7 @@ class MCPServerManager:
                 )
                 self._assign_unique_short_prefix(new_server)
                 self.registry[mcp_server.server_id] = new_server
+                self.oa_notifications.reconcile(self.registry.values())
                 await self._maybe_register_openapi_tools(new_server)
                 tool_list_notifications.servers_changed(
                     frozenset(get_server_prefix(item) or "unknown" for item in (previous, new_server))
@@ -5147,6 +5153,7 @@ class MCPServerManager:
                 )
 
         self.registry = registered_registry
+        self.oa_notifications.reconcile(self.registry.values())
         tool_list_notifications.servers_changed(
             frozenset(
                 get_server_prefix(item) or "unknown"
