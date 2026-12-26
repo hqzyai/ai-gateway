@@ -1320,8 +1320,8 @@ class MCPRequestHandler:
             )
 
             # Apply same inheritance logic as get_allowed_mcp_servers
-            if team_tools:
-                if key_tools:
+            if team_tools is not None:
+                if key_tools is not None:
                     # Both have restrictions → intersection
                     allowed_tools = list(set(team_tools) & set(key_tools))
                 else:
@@ -1366,7 +1366,7 @@ class MCPRequestHandler:
 
         except Exception as e:
             verbose_logger.warning(f"Failed to get allowed tools for server: {str(e)}")
-            return None
+            return []
 
     @staticmethod
     async def is_tool_allowed_for_server(
@@ -1656,7 +1656,7 @@ class MCPRequestHandler:
             )
         except Exception as e:
             verbose_logger.warning(f"Failed to get org object permission: {str(e)}")
-            return None
+            raise HTTPException(status_code=503, detail="MCP permissions unavailable") from e
 
     @staticmethod
     async def _get_allowed_mcp_servers_for_org(
@@ -1821,7 +1821,7 @@ class MCPRequestHandler:
             )
         except Exception as e:
             verbose_logger.warning(f"Failed to get agent object permission: {str(e)}")
-            return None
+            raise HTTPException(status_code=503, detail="MCP permissions unavailable") from e
 
     @staticmethod
     async def _get_allowed_mcp_servers_for_agent(
@@ -1905,10 +1905,10 @@ class MCPRequestHandler:
             )
 
             tools = global_mcp_server_manager.expand_tool_permissions(mcp_tool_permissions).get(server_id)
-            return list(tools) if tools else None
+            return list(tools) if tools is not None else None
         except Exception as e:
             verbose_logger.warning(f"Failed to get agent tool permissions for server: {str(e)}")
-            return None
+            return []
 
     @staticmethod
     def _get_config_server_ids_for_access_groups(config_mcp_servers, access_groups: List[str]) -> Set[str]:
