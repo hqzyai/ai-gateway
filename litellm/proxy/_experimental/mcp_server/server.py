@@ -665,6 +665,7 @@ if MCP_AVAILABLE:
             _session_manager_stateful_cm = None
             _sse_session_manager_cm = None
             _stateful_auth_context_cleanup_task = None
+            await global_mcp_server_manager.oa_notifications.close()
             tool_list_notifications.clear()
             _SESSION_MANAGERS_INITIALIZED = False
 
