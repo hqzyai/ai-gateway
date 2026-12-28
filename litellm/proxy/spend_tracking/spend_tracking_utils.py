@@ -450,6 +450,10 @@ def get_logging_payload(  # noqa: C901  # payload assembly preserves compatibili
     model_name = reconstruct_model_name(raw_model, custom_llm_provider, metadata or {})
 
     try:
+        stored_request = _get_proxy_server_request_for_spend_logs_payload(
+            metadata=metadata, litellm_params=litellm_params, kwargs=kwargs, spend_metadata=clean_metadata
+        )
+        clean_metadata["_session_title_resolved"] = True
         payload: SpendLogsPayload = SpendLogsPayload(
             request_id=str(id),
             call_type=call_type or "",
@@ -481,9 +485,7 @@ def get_logging_payload(  # noqa: C901  # payload assembly preserves compatibili
                 standard_logging_payload=standard_logging_payload, metadata=metadata
             ),
             response=_get_response_for_spend_logs_payload(payload=standard_logging_payload, kwargs=kwargs),
-            proxy_server_request=_get_proxy_server_request_for_spend_logs_payload(
-                metadata=metadata, litellm_params=litellm_params, kwargs=kwargs
-            ),
+            proxy_server_request=stored_request,
             session_id=_get_session_id_for_spend_log(
                 kwargs=kwargs,
                 standard_logging_payload=standard_logging_payload,
@@ -1121,10 +1123,29 @@ def _convert_to_json_serializable_dict(obj: Any, visited: set | None = None, max
             visited.remove(obj_id)
 
 
+def _stored_session_title(body: Mapping[str, object]) -> str | None:
+    for path in (
+        ("metadata", "agentos_session_title"),
+        ("metadata", "session_title"),
+        ("metadata", "requester_metadata", "agentos_session_title"),
+        ("body", "metadata", "agentos_session_title"),
+    ):
+        value: object = body
+        for key in path:
+            if not isinstance(value, Mapping):
+                break
+            value = value.get(key)
+        else:
+            if isinstance(value, str) and value:
+                return value[:200]
+    return None
+
+
 def _get_proxy_server_request_for_spend_logs_payload(
     metadata: dict,
     litellm_params: dict,
     kwargs: dict | None = None,
+    spend_metadata: SpendLogsMetadata | None = None,
 ) -> str:
     """
     Only store if _should_store_prompts_and_responses_in_spend_logs() is True
@@ -1161,6 +1182,8 @@ def _get_proxy_server_request_for_spend_logs_payload(
                     perform_redaction(model_call_details=_request_body, result=None)
 
             _request_body = _sanitize_request_body_for_spend_logs_payload(_request_body)
+            if spend_metadata is not None and not spend_metadata.get("session_title"):
+                spend_metadata["session_title"] = _stored_session_title(_request_body)
             _request_body_json_str = safe_dumps(_request_body)
             if LITELLM_TRUNCATED_PAYLOAD_FIELD in _request_body_json_str:
                 verbose_proxy_logger.info(

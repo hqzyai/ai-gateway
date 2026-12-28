@@ -2776,3 +2776,32 @@ async def test_compression_savings_survive_to_spend_log_payload_metadata(monkeyp
         "tokens_saved": 7000,
         "source": "compression_interception",
     }
+
+
+@pytest.mark.parametrize(
+    "body, store, expected",
+    [
+        ({"metadata": {"agentos_session_title": "运行时", "session_title": "旧标题"}}, True, "运行时"),
+        ({"metadata": {"session_title": "字" * 250}}, True, "字" * 200),
+        ({"metadata": {"requester_metadata": {"agentos_session_title": "嵌套"}}}, True, "嵌套"),
+        ({"body": {"metadata": {"agentos_session_title": "历史"}}}, True, "历史"),
+        ({"metadata": {"agentos_session_title": "不保存"}}, False, None),
+        ({"metadata": None}, True, None),
+    ],
+)
+def test_spend_log_resolves_title_from_stored_request(monkeypatch, body, store, expected):
+    monkeypatch.setattr(
+        "litellm.proxy.spend_tracking.spend_tracking_utils._should_store_prompts_and_responses_in_spend_logs",
+        lambda: store,
+    )
+    now = datetime.datetime.now(timezone.utc)
+    payload = get_logging_payload(
+        kwargs={"model": "demo", "litellm_params": {"metadata": {}, "proxy_server_request": {"body": body}}},
+        response_obj=litellm.ModelResponse(id="title-test", choices=[]),
+        start_time=now,
+        end_time=now,
+    )
+    metadata = json.loads(payload["metadata"])
+    assert metadata["_session_title_resolved"] is True
+    assert metadata["session_title"] == expected
+    assert json.loads(payload["proxy_server_request"]) == (body if store else {})

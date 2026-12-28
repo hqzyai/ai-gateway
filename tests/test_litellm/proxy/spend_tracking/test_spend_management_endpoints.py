@@ -4058,6 +4058,9 @@ async def test_ui_view_spend_logs_rehydrates_metadata_jsonb_text(client, monkeyp
 
     async def mock_query_raw(sql_query, *params):
         if 'AS metadata' in sql_query:
+            assert "WITH page AS MATERIALIZED" in sql_query
+            assert sql_query.index("OFFSET") < sql_query.index("proxy_server_request #>>")
+            assert "metadata->>'_session_title_resolved' IS DISTINCT FROM 'true'" in sql_query
             assert "proxy_server_request #>> '{metadata,agentos_session_title}'" in sql_query
             assert "'session_title', LEFT(COALESCE(" in sql_query
         return [{**raw_row, "total_count": 1}]
@@ -4477,3 +4480,26 @@ def test_ui_view_request_response_reads_from_cold_storage(client, monkeypatch):
         assert cold_logger.requested_object_keys == ["k/cold.json"]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_ui_view_spend_logs_index_and_batch_keep_user_scope(client, monkeypatch):
+    prisma = make_ui_spend_logs_mock_prisma([], lambda where: [])
+    prisma.db.query_raw = AsyncMock(side_effect=prisma.db.query_raw)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    start, end = _default_date_range()
+    params = {"user_id": "alice", "start_date": start, "end_date": end}
+    headers = {"Authorization": "Bearer sk-test"}
+    for extra in ({"x-spend-log-view": "index-v1"}, {"x-spend-log-ids": '["id-one","id-two"]'}, {}):
+        response = client.get("/spend/logs/ui", params=params, headers={**headers, **extra})
+        assert response.status_code == 200
+        sql, *args = prisma.db.query_raw.call_args.args
+        assert '"user" =' in sql and "alice" in args
+        assert ("_log_version" in sql) == bool(extra)
+        assert ("jsonb_each" in sql) == ("x-spend-log-view" in extra)
+        assert ("proxy_server_request" in sql) == ("x-spend-log-view" not in extra)
+        if "x-spend-log-ids" in extra:
+            assert "request_id = ANY(" in sql and "id-one" not in sql
+            assert ["id-one", "id-two"] in args
+    response = client.get("/spend/logs/ui", params=params, headers={**headers, "x-spend-log-ids": "[]"})
+    assert response.status_code == 400
