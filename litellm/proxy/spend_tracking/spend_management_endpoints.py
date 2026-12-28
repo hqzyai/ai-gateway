@@ -1955,6 +1955,21 @@ async def ui_view_spend_logs(
             sql_params.append(f"%{error_message}%")
             p += 1
 
+        index_only = not is_v2 and request.headers.get("x-spend-log-view") == "index-v1"
+        batch_ids = None if is_v2 else request.headers.get("x-spend-log-ids")
+        if isinstance(batch_ids, str):
+            try:
+                ids = json.loads(batch_ids)
+            except ValueError:
+                ids = None
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 100 or not all(isinstance(i, str) and i for i in ids):
+                raise HTTPException(status_code=400, detail="Invalid spend log IDs")
+            sql_conditions.append(f"request_id = ANY(${p}::text[])")
+            sql_params.append(ids)
+            p += 1
+        else:
+            batch_ids = None
+
         # Build the ORDER BY expression. ttft_ms is computed from
         # completionStartTime - startTime; non-streaming rows (where
         # completionStartTime is null or equals endTime) yield NULL, so we
@@ -1990,6 +2005,37 @@ async def ui_view_spend_logs(
         total_is_capped = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
         total_records = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
+        metadata_expr = """CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - '_session_title_resolved'
+                     ELSE COALESCE(metadata, '{}'::jsonb) END || jsonb_build_object(
+                    'session_title', LEFT(COALESCE(
+                        NULLIF(metadata->>'session_title', ''),
+                        NULLIF(metadata->>'agentos_session_title', ''),
+                        CASE WHEN metadata->>'_session_title_resolved' IS DISTINCT FROM 'true' THEN COALESCE(
+                            NULLIF(proxy_server_request #>> '{metadata,agentos_session_title}', ''),
+                            NULLIF(proxy_server_request #>> '{metadata,session_title}', ''),
+                            NULLIF(proxy_server_request #>> '{metadata,requester_metadata,agentos_session_title}', ''),
+                            NULLIF(proxy_server_request #>> '{body,metadata,agentos_session_title}', '')
+                        ) END
+                    ), 200)
+                )"""
+        version_column = ""
+        if index_only or batch_ids:
+            version_column = '"LiteLLM_SpendLogs".xmin::text AS _log_version, '
+        if index_only:
+            metadata_expr = """
+                CASE WHEN jsonb_typeof(metadata) = 'object' THEN COALESCE((
+                    SELECT jsonb_object_agg(k, v)
+                    FROM jsonb_each(metadata) AS fields(k, v)
+                    WHERE k IN (
+                        'agentos_source', 'agentos_key_alias', 'user_api_key_alias',
+                        'key_alias', 'user_api_key_hash', 'user_api_key_id', 'key_id', 'token_id',
+                        'user_api_key', 'user_api_key_user_id', 'user_api_key_team_id', 'user_api_key_org_id',
+                        'user_id', 'session_id', 'runtime_session_id', 'agentos_workspace',
+                        'agentos_run_id', 'spend_logs_metadata', 'status'
+                    ) OR (k = 'agentos_request' AND COALESCE(session_id, '') = '')
+                ), '{}'::jsonb) ELSE metadata END
+            """
+
         sql_query = f"""
             WITH page AS MATERIALIZED (
                 SELECT request_id,
@@ -2005,19 +2051,7 @@ async def ui_view_spend_logs(
                 prompt_tokens, completion_tokens, "startTime", "endTime",
                 "completionStartTime", model, model_id, model_group,
                 custom_llm_provider, api_base, "user",
-                CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - '_session_title_resolved'
-                     ELSE COALESCE(metadata, '{{}}'::jsonb) END || jsonb_build_object(
-                    'session_title', LEFT(COALESCE(
-                        NULLIF(metadata->>'session_title', ''),
-                        NULLIF(metadata->>'agentos_session_title', ''),
-                        CASE WHEN metadata->>'_session_title_resolved' IS DISTINCT FROM 'true' THEN COALESCE(
-                            NULLIF(proxy_server_request #>> '{{metadata,agentos_session_title}}', ''),
-                            NULLIF(proxy_server_request #>> '{{metadata,session_title}}', ''),
-                            NULLIF(proxy_server_request #>> '{{metadata,requester_metadata,agentos_session_title}}', ''),
-                            NULLIF(proxy_server_request #>> '{{body,metadata,agentos_session_title}}', '')
-                        ) END
-                    ), 200)
-                ) AS metadata,
+                {version_column}{metadata_expr} AS metadata,
                 cache_hit, cache_key, request_tags, team_id,
                 organization_id, end_user, requester_ip_address,
                 session_id, status, mcp_namespaced_tool_name, agent_id,
@@ -2046,8 +2080,6 @@ async def ui_view_spend_logs(
         # Calculate total pages
         total_pages = (total_records + page_size - 1) // page_size
 
-        verbose_proxy_logger.debug("data= %s", json.dumps(data, indent=4, default=str))
-
         return await _build_ui_spend_logs_response(
             prisma_client,
             data,
@@ -2055,7 +2087,7 @@ async def ui_view_spend_logs(
             page,
             page_size,
             total_pages,
-            enrich_session_counts=not is_v2,
+            enrich_session_counts=not is_v2 and not batch_ids,
             total_is_capped=total_is_capped,
         )
     except Exception as e:
