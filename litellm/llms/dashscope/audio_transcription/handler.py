@@ -231,7 +231,8 @@ class DashScopeAudioTranscriptionHandler:
         auth_headers, url, request_data, polling_interval, max_attempts = self._prepare_file_request(
             model, optional_params, litellm_params, api_key, api_base, headers, config
         )
-        http_client = client.client if client is not None else HTTPHandler().client
+        handler = client if client is not None else HTTPHandler()
+        http_client = handler.client
         if "input" not in request_data:
             request = policy_request(config.normalize_api_base(api_base), model, auth_headers["Authorization"], timeout)
             policy = http_client.send(request, auth=None, follow_redirects=False)
@@ -275,7 +276,8 @@ class DashScopeAudioTranscriptionHandler:
         auth_headers, url, request_data, polling_interval, max_attempts = self._prepare_file_request(
             model, optional_params, litellm_params, api_key, api_base, headers, config
         )
-        http_client = client.client if client is not None else AsyncHTTPHandler().client
+        handler = client if client is not None else AsyncHTTPHandler()
+        http_client = handler.client
         if "input" not in request_data:
             request = policy_request(config.normalize_api_base(api_base), model, auth_headers["Authorization"], timeout)
             policy = await http_client.send(request, auth=None, follow_redirects=False)
