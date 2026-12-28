@@ -7761,6 +7761,8 @@ def transcription(
                 "channel_id",
                 "chunk_interval",
                 "chunk_size",
+                "diarization_enabled",
+                "speaker_count",
                 "file_url",
                 "file_urls",
                 "format",

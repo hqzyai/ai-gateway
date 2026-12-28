@@ -33,6 +33,17 @@ def asr_mode(model: str) -> Literal["streaming", "filetrans", "sync"]:
     return "sync"
 
 
+class FileInput(BaseModel, frozen=True):
+    file_urls: tuple[str]
+
+
+class _FileParameters(BaseModel, frozen=True):
+    channel_id: JsonValue = None
+    language_hints: JsonValue = None
+    diarization_enabled: bool | None = None
+    speaker_count: int | None = None
+
+
 class _DashScopeASRMessage(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -175,19 +186,45 @@ class DashScopeAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
     def transform_file_transcription_request(self, model: str, optional_params: JsonObject) -> JsonObject:
         params = self.flatten_optional_params(optional_params)
-        raw_urls = params.get("file_urls")
-        file_urls = raw_urls if isinstance(raw_urls, list) else [params.get("file_url")]
-        urls = [url for url in file_urls if isinstance(url, str) and url]
-        if not urls:
-            raise ValueError("DashScope filetrans requires a public file_url or file_urls parameter.")
-        if len(urls) != 1:
-            raise ValueError("DashScope filetrans accepts exactly one public audio URL per request.")
-        parameters = {
-            key: value for key, value in params.items() if key in ("channel_id", "language_hints") and value is not None
+        url = self.file_url(params)
+        return {
+            "model": model,
+            "parameters": self.file_parameters(params),
+            **({"input": FileInput(file_urls=(url,)).model_dump(mode="json")} if url else {}),
         }
-        return JSON_OBJECT_ADAPTER.validate_python(
-            {"model": model, "input": {"file_urls": urls}, "parameters": parameters}
+
+    @staticmethod
+    def file_url(params: JsonObject) -> str | None:
+        if "file_urls" not in params and "file_url" not in params:
+            return None
+        urls = params.get("file_urls", (params.get("file_url"),))
+        if not isinstance(urls, (list, tuple)) or len(urls) != 1 or not isinstance(urls[0], str) or not urls[0].strip():
+            raise ValueError("DashScope filetrans accepts exactly one audio URL per request.")
+        return urls[0].strip()
+
+    @staticmethod
+    def file_parameters(params: JsonObject) -> JsonObject:
+        raw_enabled = params.get("diarization_enabled")
+        flag = str(raw_enabled).lower()
+        enabled = flag == "true" if flag in ("true", "false") else None
+        if raw_enabled is not None and enabled is None:
+            raise DashScopeError(400, "diarization_enabled must be true or false.")
+        raw_count = params.get("speaker_count")
+        count = (
+            int(raw_count)
+            if isinstance(raw_count, str) and raw_count.isdecimal() and len(raw_count) <= 3
+            else raw_count
         )
+        if count is not None and enabled is not True:
+            raise DashScopeError(400, "speaker_count requires diarization_enabled=true.")
+        if count is not None and (not isinstance(count, int) or not 2 <= count <= 100):
+            raise DashScopeError(400, "speaker_count must be an integer between 2 and 100.")
+        return _FileParameters(
+            channel_id=params.get("channel_id"),
+            language_hints=params.get("language_hints"),
+            diarization_enabled=enabled,
+            speaker_count=count,
+        ).model_dump(exclude_none=True)
 
     def transform_audio_transcription_response(self, raw_response: httpx.Response) -> TranscriptionResponse:
         if raw_response.status_code >= 400:
