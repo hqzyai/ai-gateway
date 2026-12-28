@@ -360,7 +360,7 @@ def _policy_response(host: str = "https://bucket.oss-cn-beijing.aliyuncs.com") -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["health", "multipart", "sync"])
+@pytest.mark.parametrize("source", ["health", "multipart", "sync", "sync_client"])
 async def test_filetrans_local_audio(source: str) -> None:
     requests: list[httpx.Request] = []
 
@@ -410,14 +410,22 @@ async def test_filetrans_local_audio(source: str) -> None:
         return httpx.Response(200, json={"transcripts": [{"text": "你好再见", "sentences": sentences}]})
 
     model = f"dashscope/{FILETRANS_31}"
-    transport = httpx.MockTransport(respond)
-    if source == "sync":
-        with httpx.Client(transport=transport) as sync_client:
-            result = litellm.transcription(
-                model=model, file=("secret.wav", b"RIFF"), api_key="sk-test", client=HTTPHandler(client=sync_client)
-            )
+    if source == "sync_client":
+        with httpx.Client(transport=httpx.MockTransport(respond)) as sync_client:
+            handler = HTTPHandler(client=sync_client)
+            result = litellm.transcription(model=model, file=("secret.wav", b"RIFF"), api_key="sk-test", client=handler)
+            assert not sync_client.is_closed
+    elif source == "sync":
+        with patch.object(HTTPHandler, "_create_sync_transport", return_value=httpx.MockTransport(respond)):
+            result = litellm.transcription(model=model, file=("secret.wav", b"RIFF"), api_key="sk-test")
     else:
-        async with httpx.AsyncClient(transport=transport) as client:
+
+        async def respond_async(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0)
+            assert not client.is_closed
+            return respond(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond_async)) as client:
             with patch.object(AsyncHTTPHandler, "create_client", return_value=client):
                 if source == "health":
                     handlers = HealthCheckHelpers.get_mode_handlers(
