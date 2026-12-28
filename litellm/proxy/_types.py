@@ -3277,6 +3277,7 @@ class SpendLogsMetadata(TypedDict):
     compression_savings: CompressionSavingsMetadata | None
     hermes_session_id: str | None
     session_title: NotRequired[str | None]
+    _session_title_resolved: NotRequired[bool]
     compression_saved_tokens: int | None
     compression_gross_saved_tokens: int | None
     compression_extra_input_tokens: int | None

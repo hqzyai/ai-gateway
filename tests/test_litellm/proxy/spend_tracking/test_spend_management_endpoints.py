@@ -4058,6 +4058,9 @@ async def test_ui_view_spend_logs_rehydrates_metadata_jsonb_text(client, monkeyp
 
     async def mock_query_raw(sql_query, *params):
         if 'AS metadata' in sql_query:
+            assert "WITH page AS MATERIALIZED" in sql_query
+            assert sql_query.index("OFFSET") < sql_query.index("proxy_server_request #>>")
+            assert "metadata->>'_session_title_resolved' IS DISTINCT FROM 'true'" in sql_query
             assert "proxy_server_request #>> '{metadata,agentos_session_title}'" in sql_query
             assert "'session_title', LEFT(COALESCE(" in sql_query
         return [{**raw_row, "total_count": 1}]

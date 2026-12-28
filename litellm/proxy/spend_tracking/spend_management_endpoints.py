@@ -1991,29 +1991,39 @@ async def ui_view_spend_logs(
         total_records = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
         sql_query = f"""
+            WITH page AS MATERIALIZED (
+                SELECT request_id,
+                       COALESCE(request_duration_ms, (EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000)::INTEGER)
+                           AS request_duration_ms
+                FROM "LiteLLM_SpendLogs"
+                WHERE {" AND ".join(sql_conditions)}
+                ORDER BY {_order_expr} {_sql_dir}{_nulls_clause}, request_id {_sql_dir}
+                LIMIT ${p} OFFSET ${p + 1}
+            )
             SELECT
                 request_id, call_type, api_key, spend, total_tokens,
                 prompt_tokens, completion_tokens, "startTime", "endTime",
                 "completionStartTime", model, model_id, model_group,
                 custom_llm_provider, api_base, "user",
-                COALESCE(metadata, '{{}}'::jsonb) || jsonb_build_object(
+                CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - '_session_title_resolved'
+                     ELSE COALESCE(metadata, '{{}}'::jsonb) END || jsonb_build_object(
                     'session_title', LEFT(COALESCE(
                         NULLIF(metadata->>'session_title', ''),
                         NULLIF(metadata->>'agentos_session_title', ''),
-                        NULLIF(proxy_server_request #>> '{{metadata,agentos_session_title}}', ''),
-                        NULLIF(proxy_server_request #>> '{{metadata,session_title}}', ''),
-                        NULLIF(proxy_server_request #>> '{{metadata,requester_metadata,agentos_session_title}}', ''),
-                        NULLIF(proxy_server_request #>> '{{body,metadata,agentos_session_title}}', '')
+                        CASE WHEN metadata->>'_session_title_resolved' IS DISTINCT FROM 'true' THEN COALESCE(
+                            NULLIF(proxy_server_request #>> '{{metadata,agentos_session_title}}', ''),
+                            NULLIF(proxy_server_request #>> '{{metadata,session_title}}', ''),
+                            NULLIF(proxy_server_request #>> '{{metadata,requester_metadata,agentos_session_title}}', ''),
+                            NULLIF(proxy_server_request #>> '{{body,metadata,agentos_session_title}}', '')
+                        ) END
                     ), 200)
                 ) AS metadata,
                 cache_hit, cache_key, request_tags, team_id,
                 organization_id, end_user, requester_ip_address,
                 session_id, status, mcp_namespaced_tool_name, agent_id,
-                COALESCE(request_duration_ms, (EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000)::INTEGER) AS request_duration_ms
-            FROM "LiteLLM_SpendLogs"
-            WHERE {" AND ".join(sql_conditions)}
-            ORDER BY {_order_expr} {_sql_dir}{_nulls_clause}
-            LIMIT ${p} OFFSET ${p + 1}
+                page.request_duration_ms
+            FROM "LiteLLM_SpendLogs" JOIN page USING (request_id)
+            ORDER BY {_order_expr} {_sql_dir}{_nulls_clause}, request_id {_sql_dir}
         """
         sql_params.extend([page_size, skip])
 
