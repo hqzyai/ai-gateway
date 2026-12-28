@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping
 from contextlib import nullcontext
+from io import BytesIO
 from queue import Queue
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -10,7 +11,8 @@ import httpx
 import pytest
 
 import litellm
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.dashscope.audio_transcription.handler import DashScopeAudioTranscriptionHandler
 from litellm.llms.dashscope.audio_transcription.transformation import (
     DashScopeAudioTranscriptionConfig,
@@ -335,3 +337,148 @@ async def test_streaming_asr_cancellation_stops_both_tasks() -> None:
         await task
     assert not socket.reading.is_set()
     assert not socket.finished
+
+
+FILETRANS_31 = "qwen-audio-3.1-asr-flash-filetrans"
+
+
+def _policy_response(host: str = "https://bucket.oss-cn-beijing.aliyuncs.com") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "data": {
+                "upload_host": host,
+                "upload_dir": "dashscope-instant/test",
+                "oss_access_key_id": "temporary-id",
+                "signature": "signed",
+                "policy": "policy-data",
+                "x_oss_object_acl": "private",
+                "x_oss_forbid_overwrite": "true",
+            }
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["health", "multipart", "sync"])
+async def test_filetrans_local_audio(source: str) -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/api/v1/uploads":
+            assert request.method == "GET"
+            assert request.headers["Authorization"] == "Bearer sk-test"
+            assert dict(request.url.params) == {"action": "getPolicy", "model": FILETRANS_31}
+            return _policy_response()
+        if request.url.host == "bucket.oss-cn-beijing.aliyuncs.com":
+            assert "Authorization" not in request.headers
+            assert request.headers["content-type"].startswith("multipart/form-data")
+            assert b"RIFF" in request.content and b"secret.wav" not in request.content
+            assert b'name="Signature"\r\n\r\nsigned' in request.content
+            assert request.content.rfind(b'name="file"') > request.content.index(b'name="key"')
+            return httpx.Response(200)
+        if request.method == "POST":
+            body = json.loads(request.content)
+            (url,) = body["input"]["file_urls"]
+            assert url.startswith("oss://dashscope-instant/test/") and url.endswith(".wav")
+            assert url[6:].encode() in requests[1].content
+            assert request.headers["X-DashScope-OssResourceResolve"] == request.headers["X-DashScope-Async"] == "enable"
+            assert body["parameters"] == (
+                {"diarization_enabled": True, "speaker_count": 2} if source == "multipart" else {}
+            )
+            return httpx.Response(200, json={"output": {"task_id": "task"}})
+        if request.url.path == "/api/v1/tasks/task":
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_status": "SUCCEEDED",
+                        "results": [{"transcription_url": "https://cdn.example.com/result.json"}],
+                    }
+                },
+            )
+        assert request.url.host == "cdn.example.com" and "Authorization" not in request.headers
+        sentences = (
+            [
+                {"begin_time": 0, "end_time": 1250, "speaker_id": 0, "text": "你好"},
+                {"begin_time": 1250, "end_time": 2300, "speaker_id": 1, "text": "再见"},
+            ]
+            if source == "multipart"
+            else []
+        )
+        return httpx.Response(200, json={"transcripts": [{"text": "你好再见", "sentences": sentences}]})
+
+    model = f"dashscope/{FILETRANS_31}"
+    transport = httpx.MockTransport(respond)
+    if source == "sync":
+        with httpx.Client(transport=transport) as sync_client:
+            result = litellm.transcription(
+                model=model, file=("secret.wav", b"RIFF"), api_key="sk-test", client=HTTPHandler(client=sync_client)
+            )
+    else:
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch.object(AsyncHTTPHandler, "create_client", return_value=client):
+                if source == "health":
+                    handlers = HealthCheckHelpers.get_mode_handlers(
+                        model, "dashscope", {"model": model, "api_key": "sk-test"}
+                    )
+                    result = await handlers["audio_transcription"]()
+                else:
+                    audio = BytesIO(b"RIFF")
+                    audio.name = "secret.wav"
+                    result = await litellm.atranscription(
+                        model=model, file=audio, api_key="sk-test", diarization_enabled="true", speaker_count="2"
+                    )
+    assert len(requests) == 5
+    assert isinstance(result, TranscriptionResponse)
+    assert result.text == "你好再见"
+    if source == "multipart":
+        assert result.model_dump()["segments"] == [
+            {"id": 0, "start": 0, "end": 1.25, "speaker_id": 0, "text": "你好"},
+            {"id": 1, "start": 1.25, "end": 2.3, "speaker_id": 1, "text": "再见"},
+        ]
+    else:
+        assert "segments" not in result.model_dump()
+
+
+@pytest.mark.parametrize("failure", ["policy", "host", "upload"])
+def test_filetrans_stops_before_task_on_upload_failure(failure: str) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            if failure == "policy":
+                return httpx.Response(403, text="sensitive")
+            if failure == "host":
+                return _policy_response("https://example.com")
+            return _policy_response()
+        assert failure == "upload" and request.url.host == "bucket.oss-cn-beijing.aliyuncs.com"
+        return httpx.Response(403, text="sensitive")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, pytest.raises(DashScopeError) as exc:
+        DashScopeAudioTranscriptionHandler().audio_transcriptions(
+            model=FILETRANS_31,
+            audio_file=("test.wav", b"RIFF"),
+            optional_params={},
+            litellm_params={},
+            model_response=TranscriptionResponse(),
+            timeout=10,
+            max_retries=0,
+            logging_obj=MagicMock(),
+            api_key="sk-test",
+            api_base=None,
+            client=HTTPHandler(client=client),
+        )
+    assert "sensitive" not in str(exc.value)
+
+
+@pytest.mark.parametrize("enabled,count", [("invalid", None), ("false", "2"), (True, "1"), (True, "101")])
+def test_filetrans_invalid_diarization(enabled: str | bool, count: str | None) -> None:
+    with pytest.raises(DashScopeError) as exc:
+        DashScopeAudioTranscriptionConfig.file_parameters({"diarization_enabled": enabled, "speaker_count": count})
+    assert exc.value.status_code == 400
+
+
+def test_filetrans_false_is_not_truthy() -> None:
+    assert DashScopeAudioTranscriptionConfig.file_parameters({"diarization_enabled": "false"}) == {
+        "diarization_enabled": False
+    }

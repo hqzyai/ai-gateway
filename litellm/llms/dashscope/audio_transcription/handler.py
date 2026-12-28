@@ -22,11 +22,17 @@ from litellm.types.utils import FileTypes, TranscriptionResponse
 from ..common_utils import DashScopeError
 from .transformation import (
     DashScopeAudioTranscriptionConfig,
+    FileInput,
     JsonObject,
     asr_mode,
 )
+from .upload import policy_request, upload_request, uploaded_url
 
 JSON_OBJECT_ADAPTER = TypeAdapter(JsonObject)
+
+
+def _seconds(milliseconds: object) -> float | None:
+    return milliseconds / 1000 if isinstance(milliseconds, (int, float)) else None
 
 
 class SyncWebSocket(Protocol):
@@ -226,6 +232,12 @@ class DashScopeAudioTranscriptionHandler:
             model, optional_params, litellm_params, api_key, api_base, headers, config
         )
         http_client = client.client if client is not None else HTTPHandler().client
+        if "input" not in request_data:
+            request = policy_request(config.normalize_api_base(api_base), model, auth_headers["Authorization"], timeout)
+            policy = http_client.send(request, auth=None, follow_redirects=False)
+            upload, file_url = upload_request(policy, audio_file, timeout)
+            result = http_client.send(upload, auth=None, follow_redirects=False)
+            request_data["input"] = FileInput(file_urls=(uploaded_url(result, file_url),)).model_dump(mode="json")
         logging_obj.pre_call(
             input="",
             api_key=api_key,
@@ -264,6 +276,12 @@ class DashScopeAudioTranscriptionHandler:
             model, optional_params, litellm_params, api_key, api_base, headers, config
         )
         http_client = client.client if client is not None else AsyncHTTPHandler().client
+        if "input" not in request_data:
+            request = policy_request(config.normalize_api_base(api_base), model, auth_headers["Authorization"], timeout)
+            policy = await http_client.send(request, auth=None, follow_redirects=False)
+            upload, file_url = upload_request(policy, audio_file, timeout)
+            result = await http_client.send(upload, auth=None, follow_redirects=False)
+            request_data["input"] = FileInput(file_urls=(uploaded_url(result, file_url),)).model_dump(mode="json")
         logging_obj.pre_call(
             input="",
             api_key=api_key,
@@ -294,13 +312,15 @@ class DashScopeAudioTranscriptionHandler:
         headers: Mapping[str, str],
         config: DashScopeAudioTranscriptionConfig,
     ) -> tuple[Mapping[str, str], str, JsonObject, float, int]:
-        auth_headers = {
-            **config.validate_environment(headers, model, [], optional_params, litellm_params, api_key, api_base),
-            "X-DashScope-Async": "enable",
-        }
+        params = config.flatten_optional_params(optional_params)
+        file_url = config.file_url(params)
+        auth = config.validate_environment(headers, model, (), optional_params, litellm_params, api_key, api_base)
+        resolve = (
+            (("X-DashScope-OssResourceResolve", "enable"),) if file_url is None or file_url.startswith("oss://") else ()
+        )
+        auth_headers = httpx.Headers((*auth.items(), ("X-DashScope-Async", "enable"), *resolve))
         url = config.get_complete_url(api_base, api_key, model, optional_params, litellm_params)
         request_data = config.transform_file_transcription_request(model, optional_params)
-        params = config.flatten_optional_params(optional_params)
         polling_interval = DashScopeAudioTranscriptionHandler._non_negative_float(params.get("polling_interval"), 1.0)
         max_attempts = DashScopeAudioTranscriptionHandler._positive_int(params.get("max_polling_attempts"), 600)
         return (
@@ -328,7 +348,7 @@ class DashScopeAudioTranscriptionHandler:
             if status == "SUCCEEDED":
                 return payload
             if status in ("FAILED", "CANCELED", "CANCELLED"):
-                raise DashScopeError(response.status_code, self._task_error(payload), response.headers)
+                raise DashScopeError(502, self._task_error(payload), response.headers)
             self._sync_sleep(polling_interval)
         raise DashScopeError(504, f"DashScope filetrans task {task_id} did not complete in time.")
 
@@ -349,7 +369,7 @@ class DashScopeAudioTranscriptionHandler:
             if status == "SUCCEEDED":
                 return payload
             if status in ("FAILED", "CANCELED", "CANCELLED"):
-                raise DashScopeError(response.status_code, self._task_error(payload), response.headers)
+                raise DashScopeError(502, self._task_error(payload), response.headers)
             await self._async_sleep(polling_interval)
         raise DashScopeError(504, f"DashScope filetrans task {task_id} did not complete in time.")
 
@@ -651,15 +671,35 @@ class DashScopeAudioTranscriptionHandler:
     def _transcripts_to_response(
         result_payloads: tuple[JsonObject, ...], task_payload: JsonObject
     ) -> TranscriptionResponse:
-        texts = tuple(
-            str(transcript.get("text", ""))
+        transcripts = tuple(
+            transcript
             for payload in result_payloads
             for raw_transcripts in (payload.get("transcripts"),)
             if isinstance(raw_transcripts, list)
             for transcript in raw_transcripts
             if isinstance(transcript, dict)
         )
-        response = TranscriptionResponse(text="\n".join(text for text in texts if text))
+        response = TranscriptionResponse(text="\n".join(str(t["text"]) for t in transcripts if t.get("text")))
+        sentences = (
+            sentence
+            for transcript in transcripts
+            for entries in (transcript.get("sentences"),)
+            if isinstance(entries, list)
+            for sentence in entries
+            if isinstance(sentence, dict) and sentence.get("speaker_id") is not None
+        )
+        segments = [
+            {
+                "id": index,
+                "speaker_id": sentence["speaker_id"],
+                "text": sentence.get("text", ""),
+                "start": _seconds(sentence.get("begin_time")),
+                "end": _seconds(sentence.get("end_time")),
+            }
+            for index, sentence in enumerate(sentences)
+        ]
+        if segments:
+            response["segments"] = segments
         usage = task_payload.get("usage")
         usage_object = usage if isinstance(usage, dict) else {}
         object.__setattr__(
