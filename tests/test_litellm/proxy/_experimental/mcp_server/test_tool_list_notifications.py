@@ -11,6 +11,7 @@ from mcp.types import ServerNotification, Tool, ToolListChangedNotification
 from starlette.requests import Request
 
 from litellm.proxy._experimental.mcp_server import server
+from litellm.proxy._experimental.mcp_server.faults.list_outcomes import ServerListFault, ServerListOk
 from litellm.proxy._experimental.mcp_server.tool_list_notifications import (
     Subscription,
     ToolListNotifications,
@@ -102,6 +103,19 @@ async def test_streamable_http_refreshes_same_session(monkeypatch: pytest.Monkey
                             tool_list_notifications.permissions_changed(team_id="example")
                             await asyncio.wait_for(changed.wait(), 3)
                             assert [t.name for t in (await client.list_tools()).tools] == ["demo"]
+                            changed.clear()
+                            listing.return_value = server.AggregateToolListing(
+                                tools=[], outcomes={"demo": ServerListFault(tag="timeout")}
+                            )
+                            assert not (await client.list_tools()).tools
+                            await asyncio.wait_for(changed.wait(), 4)
+                            listing.return_value = server.AggregateToolListing(
+                                tools=[Tool(name="demo", inputSchema={"type": "object"})],
+                                outcomes={"demo": ServerListOk(tool_count=1)},
+                            )
+                            assert [t.name for t in (await client.list_tools()).tools] == ["demo"]
+                            assert tool_list_notifications.sessions[sid].retry_count == 0
+                            assert tool_list_notifications.sessions[sid].retry_timer is None
                             assert get_id() == sid
                             assert not tool_list_notifications.sessions[sid].pending
                 assert sid not in tool_list_notifications.sessions
@@ -153,3 +167,28 @@ async def test_key_only_changes_and_failed_delivery() -> None:
     other.assert_not_awaited()
     bus.clear()
     assert not bus.sessions
+
+
+@pytest.mark.asyncio
+async def test_recovery_is_bounded_and_cancelled_on_session_removal() -> None:
+    bus = ToolListNotifications()
+    send = AsyncMock()
+    with patch("litellm.proxy._experimental.mcp_server.tool_list_notifications._RETRY_DELAYS", (60, 60)):
+        timer = None
+        for attempt in range(3):
+            sub = Subscription("team", "hash", send, AsyncMock())
+            bus.subscribe("a", sub)
+            if timer is not None:
+                assert timer.cancelled()
+            sub.listing_finished(frozenset({"wiki"}), True)
+            timer = sub.retry_timer
+            if attempt < 2:
+                assert timer is not None
+            else:
+                assert timer is None
+        sub = Subscription("team", "hash", send, AsyncMock())
+        bus.subscribe("b", sub)
+        sub.listing_finished(frozenset({"wiki"}), True)
+        bus.remove("b")
+        assert sub.retry_timer is not None and sub.retry_timer.cancelled()
+        send.assert_not_awaited()

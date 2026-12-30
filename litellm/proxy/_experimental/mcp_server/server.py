@@ -761,8 +761,14 @@ if MCP_AVAILABLE:
                 list_tools_log_source="mcp_protocol",
             )
             verbose_logger.info(f"MCP list_tools - Successfully returned {len(listing.tools)} tools")
-            if subscription is not None:
-                subscription.listed = frozenset(listing.outcomes)
+            if sid and subscription is not None and tool_list_notifications.sessions.get(sid) is subscription:
+                subscription.listing_finished(
+                    frozenset(listing.outcomes),
+                    any(
+                        outcome.tag in ("timeout", "unreachable", "upstream_error", "internal")
+                        for outcome in listing.outcomes.values()
+                    ),
+                )
             if not listing.outcomes:
                 return listing.tools
             outcome_meta = {
